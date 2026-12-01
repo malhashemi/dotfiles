@@ -226,6 +226,54 @@ class PoolTests(unittest.TestCase):
         with patch.object(self.pool.shutil,'which',return_value='/fixture/proxy'),patch.object(self.pool.subprocess,'run',side_effect=oauth):self.cli('login','backup')
         self.setup.configure_cli=lambda:None
         self.setup.ensure_runtime();self.migrate()
+
+    def test_login_preserves_native_yaml_and_stages_both_auth_paths(self):
+        path = self.root / 'config.yaml'
+        original = (
+            '# written by the proxy\n'
+            'server: {server-id: fixture, port: 8317}\n'
+            'auth-dir: /old/flat\n'
+            'oauth:\n  auth-dir: /old/nested\n'
+            'plugins:\n  enabled: true\n'
+            'api-keys: ["{{ literal }}", "001"]\n'
+        )
+        path.write_text(original)
+        # Run the actual YAML decoder and replace only the upstream OAuth CLI.
+        proxy = self.home / 'cliproxyapi'
+        proxy.write_text(
+            '#!' + sys.executable + '\n'
+            'import json, sys\nfrom pathlib import Path\n'
+            'config = Path(sys.argv[sys.argv.index("-config") + 1])\n'
+            'data = json.loads(config.read_text())\n'
+            'stage = config.parent / "auth"\n'
+            'assert data["auth-dir"] == data["oauth"]["auth-dir"] == str(stage)\n'
+            'assert data["server"] == {"server-id": "fixture", "port": 8317}\n'
+            'assert data["plugins"]["enabled"] is True\n'
+            'assert data["api-keys"] == ["{{ literal }}", "001"]\n'
+            'stage.mkdir()\n'
+            '(stage / "new.json").write_text(' + repr(json.dumps(self.auth('backup'))) + ')\n'
+        )
+        proxy.chmod(0o700)
+        with patch.dict(os.environ, PATH=str(self.home) + os.pathsep + os.environ['PATH']):
+            self.cli('login', 'backup')
+        self.assertEqual(path.read_text(), original)
+        self.assertEqual(self.pool.inventory()['accounts']['backup']['state'], 'active')
+
+    def test_yaml_guard_rejects_foreign_auth_dir_and_invalid_input(self):
+        path = self.root / 'config.yaml'
+        guard = load('guard', SOURCE / 'dot_local/bin/executable_cpapi')
+        guard.ROOT = self.root
+        path.write_text('oauth: {auth-dir: /elsewhere}\n')
+        with self.assertRaisesRegex(ValueError, 'auth-dir differs'):
+            guard.require_proxy_stopped()
+        for contents in ('api-keys: [private-fixture\n', '- private-fixture\n'):
+            path.write_text(contents)
+            with self.subTest(contents=contents), self.assertRaises(ValueError) as failure:
+                guard.require_proxy_stopped()
+            self.assertIn('config.yaml', str(failure.exception))
+            self.assertNotIn('private-fixture', str(failure.exception))
+            self.assertEqual(path.read_text(), contents)
+
     def test_fresh_hooks_only_preferences_merge_connection(self):
         original={'hooks':{'local':[]},'permissions':{'allow':['read']},'env':{'KEEP':'yes'},'model':'user'}
         self.write(self.home/'.claude/settings.json',original);self.setup.configure_cli=lambda:None

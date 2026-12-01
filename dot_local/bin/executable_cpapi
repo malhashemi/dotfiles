@@ -29,6 +29,32 @@ def read(path, default=None):
     return json.loads(path.read_text()) if path.exists() else copy.deepcopy(default)
 
 
+def read_proxy_config(path):
+    contents = path.read_text()
+    try:
+        config = json.loads(contents)
+    except json.JSONDecodeError:
+        # Use chezmoi's YAML decoder even when the invoking Python has no YAML
+        # package. Keep the config on stdin as data and suppress parser excerpts.
+        search_path = os.pathsep.join([*os.get_exec_path(), '/opt/homebrew/bin', '/usr/local/bin'])
+        chezmoi = shutil.which('chezmoi', path=search_path)
+        if not chezmoi:
+            raise ValueError('Reading YAML config.yaml requires chezmoi') from None
+        with tempfile.TemporaryDirectory() as empty:
+            result = subprocess.run(
+                [chezmoi, '--source', empty, '--config', os.devnull, '--config-format', 'toml',
+                 '--persistent-state', str(Path(empty) / 'state.db'), 'execute-template',
+                 '--with-stdin', '{{ .chezmoi.stdin | fromYaml | toJson }}'],
+                input=contents, text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            )
+        if result.returncode:
+            raise ValueError('Cannot parse config.yaml as YAML') from None
+        config = json.loads(result.stdout)
+    if not isinstance(config, dict):
+        raise ValueError('config.yaml must contain a mapping')
+    return config
+
+
 def save(path, value, exclusive=False):
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd, name = tempfile.mkstemp(prefix='.' + path.name, dir=path.parent)
@@ -103,7 +129,8 @@ def require_proxy_stopped():
     These checks detect mistakes, not a lock shared with the upstream process.
     A file comparison cannot protect against an in-memory token refresh.
     """
-    config = read(ROOT/'config.yaml', {})
+    path = ROOT / 'config.yaml'
+    config = read_proxy_config(path) if path.exists() else {}
     directory = Path(effective(config, 'oauth', 'auth-dir', str(ROOT/'auth'))).expanduser()
     if directory.resolve() != (ROOT/'auth').resolve():
         raise ValueError('Configured OAuth auth-dir differs from managed auth directory; reconcile paths first')
@@ -248,7 +275,10 @@ def login(data, name, extra):
     proxy = shutil.which('cliproxyapi') or shutil.which('cli-proxy-api')
     if not proxy: raise ValueError('CLIProxyAPI binary missing')
     with tempfile.TemporaryDirectory(prefix='oauth-',dir=ROOT) as tmp:
-        stage = Path(tmp); config = read(ROOT/'config.yaml'); config['auth-dir']=str(stage/'auth'); config.setdefault('oauth', {})['auth-dir']=str(stage/'auth')
+        stage = Path(tmp)
+        config = read_proxy_config(ROOT / 'config.yaml')
+        config['auth-dir'] = str(stage / 'auth')
+        config.setdefault('oauth', {})['auth-dir'] = config['auth-dir']
         save(stage/'config.yaml',config)
         subprocess.run([proxy,'-config',str(stage/'config.yaml'),FLAGS[record['provider']],*extra],check=True)
         files = list((stage/'auth').glob('*.json'))
