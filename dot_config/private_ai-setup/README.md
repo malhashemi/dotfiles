@@ -139,11 +139,11 @@ into each application's own settings. There is no background synchronization.
 
 | File | Purpose | Used when |
 | --- | --- | --- |
-| `models.json` | Shared model choices, reasoning effort and Codex service tier | CLI and T3 preference merges |
-| `cli-preferences.json` | Shared Claude and Grok preferences | CLI preference merge |
-| `t3/preferences.json` | Shared server, desktop, browser and model-menu preferences | T3 preference merge |
-| `t3/profiles.json` | Native provider definitions | T3 preference merge |
-| `t3/keybindings.json` | Shared shortcuts with platform-specific modifiers | T3 preference merge |
+| `models.json` | Shared model choices (including T3 Git-text, fallback and speech models), reasoning effort and Codex service tier | CLI and T3 preference merges |
+| `cli-preferences.json` | Shared Claude, Codex and Grok preferences; `claudePlatforms` per-OS Claude values; `claudePlugins` shared marketplaces and plugins | CLI preference merge |
+| `t3/preferences.json` | Shared server, desktop, browser and model-menu preferences; `server.favorites` are added when missing | T3 preference merge |
+| `t3/profiles.json` | Native provider definitions: `set` fields are owned, `seed` only creates a missing instance, `platforms` overlays per OS | T3 preference and pool merges |
+| `t3/keybindings.json` | Intentional shortcut overrides (`bindings`, platform-specific modifiers) and `retired` ones this setup removes | T3 preference merge |
 | `bootstrap.json` | Seed configuration for a new proxy and the quota-reset-router plugin block | Installation and pool config phase |
 | `proxy-headers.json` | Explicit provider header overrides; `null` removes a managed header | Installation or proxy header merge |
 | `machine.json` | This machine's role, hosts and remote-access choices, rendered from local chezmoi answers | Setup and connection commands |
@@ -171,6 +171,19 @@ input file alone does not change an existing app's settings. Close T3 before
 applying its preferences; start new CLI sessions to use updated defaults.
 Direct changes inside an app stay local until deliberately captured in these
 portable inputs. A later preference merge reapplies the selected shared keys.
+
+The merges own only the fields named in these inputs. Provider instances keep
+every field their profile does not own (for example `usageAccess`, display
+names and custom models); favorites, model menus and keybindings the user adds
+are never removed or reordered; keys such as `guestSharingEnabled` that no
+input names are left as each machine has them. T3 keybindings list only
+deliberate overrides, not the app's defaults. `mcpGatewayEnabled` is set only
+when the local chezmoi answer `ai.t3_mcp_gateway` is `true` or `false`.
+
+`--cli-diff` also lists the Claude plugin steps (`claude plugin marketplace
+add` / `install` / `uninstall` of a replaced copy) that `--apply-cli-changes`
+runs at user scope. Plugins outside `claudePlugins.enabled` keep their state;
+only an entry named in `replaces` is swapped for the shared one.
 
 The helper is `~/.local/bin/ai-setup`. The proxy directory holds live
 connection settings and credentials, while private historical backups belong

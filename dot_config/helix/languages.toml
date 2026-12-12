@@ -1,0 +1,18 @@
+[[language]]
+name = "rust"
+auto-format = false
+
+[language-server.gpt]
+command = "helix-gpt"
+
+[language-server.ts]
+command = "typescript-language-server"
+args = ["--stdio"]
+language-id = "javascript"
+
+[[language]]
+name = "typescript"
+language-servers = [
+    "ts",
+    "gpt"
+]

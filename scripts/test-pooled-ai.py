@@ -312,6 +312,65 @@ class PoolTests(unittest.TestCase):
         defaults=self.setup.model_defaults()
         self.assertFalse(defaults['catalog'][0].get('t3Custom',False))
         self.assertNotIn('contextWindow',[o['id'] for o in defaults['t3']['defaultModelSelection']['options']])
+    def live_t3(self):
+        instances={'claudeAgent':{'driver':'claudeAgent','enabled':True,'usageAccess':'allowed','environment':[],
+                                  'config':{'binaryPath':'claude','homePath':'','customModels':[{'slug':'mine'}],'launchArgs':'','autoCompactWindow':''}},
+                   'opencode':{'driver':'opencode','enabled':False,'config':{'binaryPath':'opencode','serverUrl':'','customModels':[]}},
+                   'cursor':{'driver':'cursor','displayName':'Grok Build','enabled':True,'usageAccess':'allowed'}}
+        settings={'providerInstances':instances,'favorites':[{'provider':'grok','model':'grok-4.7'},{'provider':'opencode','model':'x/y'}],
+                  'providerModelPreferences':{'claudeAgent':{'hidden':['z']}},'guestSharingEnabled':True,'mcpGatewayEnabled':True,
+                  'storageCleanup':{'worktreeKeepWhen':'any-local-files'}}
+        self.write(self.home/'.t3/userdata/settings.json',settings);return settings
+    def test_t3_plan_merges_owned_fields_only(self):
+        live=self.live_t3()
+        server={p.name:a for p,_,a in self.setup.planned_t3({'role':'headless'})}['settings.json']
+        claude=server['providerInstances']['claudeAgent']
+        self.assertEqual(claude['usageAccess'],'allowed');self.assertEqual(claude['config']['customModels'],[{'slug':'mine'}])
+        self.assertFalse(server['providerInstances']['opencode']['enabled'])
+        self.assertEqual(server['providerInstances']['cursor']['displayName'],'Grok Build')
+        self.assertTrue(server['providerInstances']['antigravity']['enabled'])
+        self.assertEqual(server['favorites'][:2],live['favorites'])
+        self.assertIn({'provider':'codex','model':'gpt-6.3-astra'},server['favorites'])
+        self.assertEqual(server['providerModelPreferences']['claudeAgent'],{'hidden':['z']})
+        self.assertTrue(server['guestSharingEnabled']);self.assertTrue(server['mcpGatewayEnabled'])
+        self.assertEqual(server['storageCleanup'],{'worktreeKeepWhen':'any-local-files','worktreeOnMerge':True,'worktreeOnDelete':True})
+        self.assertEqual(server['sourceControlWriterModelSelection'],{'instanceId':'cursor','model':'grok-4.7'})
+        self.assertFalse({p.name:a for p,_,a in self.setup.planned_t3({'role':'headless','t3_mcp_gateway':False})}['settings.json']['mcpGatewayEnabled'])
+    def test_pool_plan_keeps_claude_usage_access_and_menu(self):
+        self.live_t3();self.pool.migrate_accounts(True)
+        with contextlib.redirect_stdout(io.StringIO()):self.setup.migrate_pool({'role':'headless'},True,phase='t3')
+        server=self.pool.read(self.home/'.t3/userdata/settings.json')
+        self.assertEqual(server['providerInstances']['claudeAgent']['usageAccess'],'allowed')
+        self.assertEqual(server['providerModelPreferences']['claudeAgent'],{'hidden':['z']})
+    def test_retired_keybinding_removed_and_user_bindings_kept(self):
+        mine={'key':'ctrl+w','command':'script.custom.run'};stale={'key':'mod+shift+b','command':'rightPanel.toggle'}
+        panel={'key':'mod+shift+b','command':'threadPanel.toggle','when':'!terminalFocus'}
+        self.write(self.home/'.t3/userdata/keybindings.json',[mine,stale,panel])
+        bindings={p.name:a for p,_,a in self.setup.planned_t3({'role':'headless'})}['keybindings.json']
+        self.assertIn(mine,bindings);self.assertIn(panel,bindings);self.assertNotIn(stale,bindings)
+    def test_cli_plan_plugins_and_preferences(self):
+        self.write(self.home/'.claude/settings.json',{'model':'opus[1m]','enabledPlugins':{'expo@anthropic-plugin-directory':True,'example-skills@anthropic-agent-skills':False,'typescript-lsp@claude-plugins-official':True},
+                   'modelSettings':{'claude-fable-5-1':{'effortLevel':'high'}},'env':{'KEEP':'yes'}})
+        (self.home/'.codex').mkdir();(self.home/'.codex/config.toml').write_text('model = "old"\n[tui]\ntheme = "x"\n')
+        (self.home/'.grok').mkdir();(self.home/'.grok/config.toml').write_text('[models]\ndefault_reasoning_effort = "medium"\n')
+        self.write(self.home/'.claude/plugins/installed_plugins.json',{'plugins':{'expo@anthropic-plugin-directory':[{}],'onlay@onlay':[{}]}})
+        self.write(self.home/'.claude/plugins/known_marketplaces.json',{'onlay':{}})
+        plan={p.name:b for p,_,b in self.setup.planned_cli()}
+        claude=json.loads(plan['settings.json'])
+        self.assertEqual(claude['model'],'opus');self.assertFalse(claude['idleCompaction'])
+        self.assertEqual(claude['modelSettings']['claude-opus-5-5']['autoCompactWindow'],1000000);self.assertIn('claude-fable-5-1',claude['modelSettings'])
+        self.assertEqual(claude['env']['CLAUDE_CODE_AUTO_COMPACT_WINDOW'],'1000000');self.assertEqual(claude['env']['KEEP'],'yes')
+        plugins=claude['enabledPlugins'];self.assertNotIn('expo@anthropic-plugin-directory',plugins)
+        self.assertTrue(plugins['expo@claude-plugins-official']);self.assertFalse(plugins['example-skills@anthropic-agent-skills']);self.assertTrue(plugins['typescript-lsp@claude-plugins-official'])
+        import tomllib
+        codex=tomllib.loads([b for p,_,b in self.setup.planned_cli() if p.parent.name=='.codex'][0])
+        self.assertEqual(codex['model'],'gpt-6.3-astra');self.assertEqual(codex['features'],{'hooks':True,'realtime_conversation':True});self.assertEqual(codex['tui'],{'theme':'x'})
+        grok=tomllib.loads([b for p,_,b in self.setup.planned_cli() if p.parent.name=='.grok'][0])
+        self.assertEqual(grok['models']['default_reasoning_effort'],'high');self.assertTrue(grok['subagents']['toggle']['grok-build'])
+        steps=[' '.join(s) for s in self.setup.planned_claude_plugin_steps()]
+        self.assertIn('claude plugin marketplace add anthropics/skills',steps);self.assertNotIn('claude plugin install onlay@onlay --scope user',steps)
+        self.assertIn('claude plugin uninstall expo@anthropic-plugin-directory --scope user',steps)
+        self.assertLess(steps.index('claude plugin install expo@claude-plugins-official --scope user'),steps.index('claude plugin uninstall expo@anthropic-plugin-directory --scope user'))
     def test_proxy_guard_detects_process_and_endpoint(self):
         guard=load('guard',SOURCE/'dot_local/bin/executable_cpapi');guard.ROOT=self.root
         with patch.object(guard.subprocess,'run',return_value=types.SimpleNamespace(stdout='/usr/bin/CLIProxyAPI\n')):

@@ -41,6 +41,58 @@
     "statusLine": {
       "type": "command",
       "command": "bash \"$HOME/.claude/statusline.sh\""
+    },
+    "idleCompaction": false,
+    "modelSettings": {
+      "claude-opus-5-5": {
+        "effortLevel": "high",
+        "autoCompactWindow": 1000000
+      }
+    },
+    "env": {
+      "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "1000000"
+    }
+  },
+  "claudePlatforms": {
+    "darwin": {
+      "voice": {
+        "enabled": true,
+        "mode": "hold"
+      }
+    }
+  },
+  "claudePlugins": {
+    "marketplaces": {
+      "anthropic-agent-skills": {
+        "source": "github",
+        "repo": "anthropics/skills"
+      },
+      "claude-plugins-official": {
+        "source": "github",
+        "repo": "anthropics/claude-plugins-official"
+      },
+      "onlay": {
+        "source": "github",
+        "repo": "malhashemi/onlay"
+      }
+    },
+    "enabled": [
+      "onlay@onlay",
+      "document-skills@anthropic-agent-skills",
+      "frontend-design@claude-plugins-official",
+      "playground@claude-plugins-official",
+      "expo@claude-plugins-official"
+    ],
+    "replaces": {
+      "expo@claude-plugins-official": [
+        "expo@anthropic-plugin-directory"
+      ]
+    }
+  },
+  "codex": {
+    "features": {
+      "hooks": true,
+      "realtime_conversation": true
     }
   },
   "grok": {
@@ -48,11 +100,19 @@
       "theme": "auto",
       "compact_mode": false,
       "group_tool_verbs": true,
-      "show_thinking_blocks": true
+      "show_thinking_blocks": true,
+      "max_thoughts_width": 120,
+      "fork_secondary_model": "grok-build",
+      "permission_mode": "auto"
     },
     "compat": {
       "claude": {
         "agents": false
+      }
+    },
+    "subagents": {
+      "toggle": {
+        "grok-build": true
       }
     }
   }

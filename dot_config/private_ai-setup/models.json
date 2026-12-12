@@ -20,6 +20,54 @@
       "pickerSuffix": "[1m]"
     },
     {
+      "id": "claude-fable-5-2",
+      "name": "Claude Fable 5.2",
+      "provider": "claude",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    {
+      "id": "gpt-6.3-astra",
+      "name": "GPT-6.3 Astra",
+      "provider": "codex",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    {
+      "id": "gpt-6.2-astra",
+      "name": "GPT-6.2 Astra",
+      "provider": "codex",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    {
+      "id": "gpt-6.2-sol",
+      "name": "GPT-6.2 Sol",
+      "provider": "codex",
+      "efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max"
+      ]
+    },
+    {
       "id": "gpt-6-astra",
       "name": "GPT-6 Astra",
       "provider": "codex",
@@ -103,7 +151,7 @@
     "claude-opus-4-5": "claude-opus-4-5-20251101"
   },
   "providers": {
-    "codex": "gpt-6-astra",
+    "codex": "gpt-6.3-astra",
     "claude": "claude-opus-5-5",
     "grok": "grok-4.7"
   },
@@ -115,7 +163,11 @@
     "grok-4.6": "medium",
     "claude-opus-5-5": "high",
     "gpt-6.1-sol": "xhigh",
-    "gpt-6-luna": "xhigh"
+    "gpt-6-luna": "xhigh",
+    "gpt-6.3-astra": "xhigh",
+    "gpt-6.2-astra": "xhigh",
+    "gpt-6.2-sol": "xhigh",
+    "claude-fable-5-2": "high"
   },
   "codexServiceTier": "default",
   "cli": {
@@ -144,14 +196,30 @@
       "model": "grok-4.7-build-fast"
     },
     "sourceControlWriterModelSelection": {
-      "instanceId": "grok",
-      "model": "grok-4.6",
+      "instanceId": "cursor",
+      "model": "grok-4.7"
+    },
+    "fallbackModelSelection": {
+      "instanceId": "codex",
+      "model": "gpt-6.2-astra",
       "options": [
         {
           "id": "reasoningEffort",
-          "value": "medium"
+          "value": "xhigh"
+        },
+        {
+          "id": "serviceTier",
+          "value": "default"
+        },
+        {
+          "id": "cyberAccessProgram",
+          "value": "standard"
         }
       ]
+    },
+    "speechPostProcessingModelSelection": {
+      "instanceId": "codex",
+      "model": "gpt-6-luna"
     }
   }
 }

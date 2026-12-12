@@ -7,4 +7,5 @@
     "remote_access" (get $ai "remote_access" | default false)
     "ssh_user" (get $machine "ssh_user" | default .chezmoi.username)
     "hosts" (get . "tailscale_hosts" | default dict)
+    "t3_mcp_gateway" (get $ai "t3_mcp_gateway")
     | toPrettyJson }}

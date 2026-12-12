@@ -188,7 +188,9 @@ def planned_cli(hooks_only=False):
         'model': claude['model'],
         'effortLevel': claude['effort'],
     })
+    common = merge_preferences(common, preferences.get('claudePlatforms', {}).get(sys.platform, {}))
     proposed = merge_claude_preferences(merge_preferences(inherited, existing), common)
+    proposed = merge_claude_plugins(proposed, preferences.get('claudePlugins', {}))
     if (ROOT / 'client-key').exists():
         proposed.setdefault('env', {}).update({
             'ANTHROPIC_BASE_URL': 'http://127.0.0.1:8317',
@@ -205,8 +207,9 @@ def planned_cli(hooks_only=False):
     grok = cli.get('grok') or {'model': models['providers']['grok'],
                                'effort': models['effort'][models['providers']['grok']]}
     for relative, selected in [
-        ('.codex/config.toml', {'model': codex, 'model_reasoning_effort': models['effort'][codex],
-                                'service_tier': models['codexServiceTier']}),
+        ('.codex/config.toml', merge_preferences(preferences.get('codex', {}), {
+            'model': codex, 'model_reasoning_effort': models['effort'][codex],
+            'service_tier': models['codexServiceTier']})),
         ('.grok/config.toml', merge_preferences(preferences.get('grok', {}), {
             'models': {'default': grok['model'], 'default_reasoning_effort': grok['effort']}})),
     ]:
@@ -216,10 +219,72 @@ def planned_cli(hooks_only=False):
     return [(p, a, b) for p, a, b in changes if a != b]
 
 
+def merge_claude_plugins(settings, plugins):
+    """Declare the shared marketplaces and enable the shared plugins.
+
+    Plugins outside the list keep their state (enabled or disabled). A shared
+    plugin that `replaces` another copy of itself from a different marketplace
+    takes over that entry; nothing else is ever disabled.
+    """
+    result = copy.deepcopy(settings)
+    if not plugins:
+        return result
+    known = result.setdefault('extraKnownMarketplaces', {})
+    for name, source in plugins.get('marketplaces', {}).items():
+        known[name] = merge_preferences(known.get(name, {}), {'source': source})
+    enabled = result.setdefault('enabledPlugins', {})
+    for plugin in plugins.get('enabled', []):
+        enabled[plugin] = True
+        for old in plugins.get('replaces', {}).get(plugin, []):
+            enabled.pop(old, None)
+    return result
+
+
+def planned_claude_plugin_steps():
+    """Commands that install what the shared plugin list needs, user scope.
+
+    Read from Claude's own plugin registry; nothing is run here.
+    """
+    plugins = read_json(INPUTS / 'cli-preferences.json').get('claudePlugins', {})
+    registry = HOME_DIR / '.claude/plugins'
+    known = read_json(registry / 'known_marketplaces.json', {})
+    installed = read_json(registry / 'installed_plugins.json', {}).get('plugins', {})
+    steps = []
+    for name, source in plugins.get('marketplaces', {}).items():
+        if name not in known:
+            if source.get('source') != 'github' or not source.get('repo'):
+                raise ValueError('Only GitHub marketplace sources are supported: ' + name)
+            steps.append(['claude', 'plugin', 'marketplace', 'add', source['repo']])
+    for plugin in plugins.get('enabled', []):
+        if plugin not in installed:
+            steps.append(['claude', 'plugin', 'install', plugin, '--scope', 'user'])
+        for old in plugins.get('replaces', {}).get(plugin, []):
+            if old in installed:
+                steps.append(['claude', 'plugin', 'uninstall', old, '--scope', 'user'])
+    return steps
+
+
 def print_cli_diff():
     for path, before, after in planned_cli():
         parse = tomllib.loads if path.suffix == '.toml' else json.loads
         print_t3_diff([(path, parse(before) if before else {}, parse(after))])
+    steps = planned_claude_plugin_steps()
+    if steps:
+        print('Claude plugin steps (run by --apply-cli-changes):')
+        for step in steps:
+            print('  ' + ' '.join(step))
+
+
+def install_claude_plugins():
+    steps = planned_claude_plugin_steps()
+    if not steps:
+        return
+    claude = shutil.which('claude') or HOME_DIR / '.local/bin/claude'
+    if not Path(claude).exists():
+        print('Claude Code is not installed; shared plugins are declared in settings only.')
+        return
+    for step in steps:
+        run([claude, *step[1:]])
 
 
 def configure_cli(allow_existing=False, hooks_only=False):
@@ -237,6 +302,8 @@ def configure_cli(allow_existing=False, hooks_only=False):
         temp.replace(path)
     if changes:
         print('Saved selected CLI preferences. Backups:', archive if archive.exists() else 'not needed')
+    if allow_existing and not hooks_only:
+        install_claude_plugins()
 
 
 QUOTA_ROUTER_INSTALLER = 'install-quota-router'
@@ -707,6 +774,9 @@ def machine_settings(headless=False):
     for key in ('enabled', 'remote_access', 'autologin'):
         if key in machine and not isinstance(machine[key], bool):
             raise ValueError('machine.json: ' + key + ' must be a boolean.')
+    # Optional: unset ("" from the template) leaves T3's MCP gateway as it is.
+    if machine.get('t3_mcp_gateway') not in ('', None, True, False):
+        raise ValueError('machine.json: t3_mcp_gateway must be a boolean or unset.')
     return machine
 
 
@@ -740,6 +810,35 @@ def pooled_model_preferences(settings, reset_claude_menu=True):
     return result
 
 
+def provider_profiles():
+    """Native T3 provider definitions, resolved for this platform.
+
+    Each profile has `set` (fields this setup owns and enforces) and `seed`
+    (used only when the instance does not exist yet). `platforms.<sys.platform>`
+    overlays either part, e.g. a binary name that differs on macOS.
+    """
+    profiles = json.loads((INPUTS / 't3/profiles.json').read_text().replace('@HOME@', str(HOME_DIR)))
+    resolved = {}
+    for name, profile in profiles.items():
+        if not isinstance(profile, dict) or not set(profile) <= {'set', 'seed', 'platforms'}:
+            raise ValueError('t3/profiles.json is not in the set/seed format; deploy the matching ai-setup inputs.')
+        overlay = profile.get('platforms', {}).get(sys.platform, {})
+        resolved[name] = {part: merge_preferences(profile.get(part, {}), overlay.get(part, {}))
+                          for part in ('set', 'seed')}
+    return resolved
+
+
+def merge_provider_instance(instances, name, profile):
+    """Create a missing instance from its whole profile; otherwise merge only
+    the owned fields. Anything else the user or T3 stored on the instance
+    (usageAccess, display name, custom models, extra config) is kept as is."""
+    current = instances.get(name)
+    if current is None:
+        instances[name] = merge_preferences(profile['seed'], profile['set'])
+    else:
+        instances[name] = merge_preferences(current, profile['set'])
+
+
 def planned_t3(machine):
     state = HOME_DIR / '.t3/userdata'
     preferences = read_json(INPUTS / 't3/preferences.json')
@@ -747,13 +846,13 @@ def planned_t3(machine):
     current = read_json(path, {})
     result = copy.deepcopy(current)
     instances = result.setdefault('providerInstances', {})
-    profiles = json.loads((INPUTS / 't3/profiles.json').read_text().replace('@HOME@', str(HOME_DIR)))
     models = model_defaults()
     retired = set(models.get('retired', []))
     for name in list(instances):
         if name in ('claude-mixed-a', 'claude-mixed-b'):
             del instances[name]
-    instances['claudeAgent'] = profiles['claudeAgent']
+    for name, profile in provider_profiles().items():
+        merge_provider_instance(instances, name, profile)
     management_key = ROOT / 'management-key'
     if management_key.exists():
         result.setdefault('usageLimitSources', {})['local-cliproxy'] = {
@@ -761,11 +860,17 @@ def planned_t3(machine):
             'managementKey': current.get('usageLimitSources', {}).get('local-cliproxy', {}).get('managementKey')
                 if current.get('usageLimitSources', {}).get('local-cliproxy', {}).get('managementKey') == '\u2022' * 6
                 else management_key.read_text().strip(), 'enabled': True}
-    for name in ('codex', 'grok'):
-        # Keep existing provider-specific credentials, paths and enablement.
-        instances.setdefault(name, {'driver': name, 'enabled': True,
-                                   'config': {'binaryPath': name}, 'environment': []})
-    result = pooled_model_preferences(merge_preferences(result, preferences['server']), reset_claude_menu=False)
+    server = copy.deepcopy(preferences['server'])
+    # Favorites are the user's list on the server: the shared ones are added
+    # when missing, never reordered, and other favorites are never removed.
+    favorites = server.pop('favorites', [])
+    result = pooled_model_preferences(merge_preferences(result, server), reset_claude_menu=False)
+    for favorite in favorites:
+        if favorite not in result['favorites']:
+            result['favorites'].append(copy.deepcopy(favorite))
+    # Optional per-machine choice from local chezmoi answers; unset leaves it alone.
+    if isinstance(machine.get('t3_mcp_gateway'), bool):
+        result['mcpGatewayEnabled'] = machine['t3_mcp_gateway']
     for field, provider in models['t3'].items():
         result[field] = model_selection(provider)
     changes = [(path, current, result)]
@@ -774,12 +879,21 @@ def planned_t3(machine):
     current = read_json(path, [])
     result = copy.deepcopy(current)
     modifier = 'ctrl' if sys.platform == 'darwin' else 'mod'
-    bindings = json.loads((INPUTS / 't3/keybindings.json').read_text().replace('@THREAD_MOD@', modifier))
-    identities = {(b['command'], b.get('when', ''), b['key']) for b in bindings}
+    spec = json.loads((INPUTS / 't3/keybindings.json').read_text().replace('@THREAD_MOD@', modifier))
+    if isinstance(spec, list):
+        spec = {'bindings': spec}
+    bindings = spec['bindings']
+
+    def identity(binding):
+        return binding['command'], binding.get('when', ''), binding['key']
+
+    identities = {identity(b) for b in bindings}
+    # Shortcuts this setup used to write and no longer wants; exact matches only.
+    retired_bindings = {identity(b) for b in spec.get('retired', [])} - identities
     # Remove only the old platform's digit shortcut; retain user-added shortcuts.
-    result = [b for b in result if not (
+    result = [b for b in result if identity(b) not in retired_bindings and not (
         b['command'].startswith('thread.jump.') and re.fullmatch(r'(ctrl|mod)\+[1-9]', b['key'])
-        and (b['command'], b.get('when', ''), b['key']) not in identities)]
+        and identity(b) not in identities)]
     for binding in bindings:
         if binding not in result:
             result.append(copy.deepcopy(binding))
@@ -788,24 +902,22 @@ def planned_t3(machine):
         path = state / 'client-settings.json'
         current = read_json(path, {})
         result = copy.deepcopy(current)
-        result.update({key: value for key, value in preferences['client'].items() if key != 'favorites'})
-        favorites = result.setdefault('favorites', [])
-        for favorite in preferences['client'].get('favorites', []):
-            if favorite not in favorites:
-                favorites.append(copy.deepcopy(favorite))
-        # Retired IDs may be favorited under any provider, with or without a provider prefix.
-        # Mixed profiles no longer offer other providers' models; those run in their own providers.
-        elsewhere = {m['id'] for m in models['catalog'] if m.get('provider') != 'claude'}
-        result['favorites'] = [f for f in favorites
-                               if not f.get('provider', '').startswith('claude-mixed-')
-                               and f.get('model', '').rsplit('/', 1)[-1] not in retired
-                               and not (f.get('provider', '').startswith('claude-mixed-')
-                                        and f.get('model') in elsewhere)]
-        menus = result.setdefault('providerModelPreferences', {})
-        for name in ('claude-mixed-a', 'claude-mixed-b'):
-            menus.pop(name, None)
-        for name, fields in preferences['modelMenus'].items():
-            menus.setdefault(name, {}).update(fields)
+        result.update(preferences['client'])
+        if 'favorites' in result:
+            # Legacy client copy (the server owns favorites now): only drop
+            # retired IDs and retired mixed providers, under any provider prefix.
+            elsewhere = {m['id'] for m in models['catalog'] if m.get('provider') != 'claude'}
+            result['favorites'] = [f for f in result['favorites']
+                                   if not f.get('provider', '').startswith('claude-mixed-')
+                                   and f.get('model', '').rsplit('/', 1)[-1] not in retired
+                                   and not (f.get('provider', '').startswith('claude-mixed-')
+                                            and f.get('model') in elsewhere)]
+        if 'providerModelPreferences' in result or preferences['modelMenus']:
+            menus = result.setdefault('providerModelPreferences', {})
+            for name in ('claude-mixed-a', 'claude-mixed-b'):
+                menus.pop(name, None)
+            for name, fields in preferences['modelMenus'].items():
+                menus.setdefault(name, {}).update(fields)
         changes.append((path, current, result))
         path = state / 'desktop-settings.json'
         current = read_json(path, {})
@@ -838,6 +950,10 @@ def changed_values(before, after):
     return old, new
 
 
+# Non-secret settings env shown in previews; every other env value is redacted.
+SAFE_ENV = ('CLAUDE_CODE_AUTO_COMPACT_WINDOW',)
+
+
 def redact_settings(value):
     if isinstance(value, list):
         return [redact_settings(v) for v in value]
@@ -850,7 +966,9 @@ def redact_settings(value):
             return {**value, 'value': '<local value>'}
     result = {}
     for key, item in value.items():
-        if key == 'env' or re.search(r'token|secret|password|api.?key|managementKey|authorization', key, re.I):
+        if key == 'env' and isinstance(item, dict):
+            result[key] = {name: v if name in SAFE_ENV else '<local value>' for name, v in item.items()}
+        elif key == 'env' or re.search(r'token|secret|password|api.?key|managementKey|authorization', key, re.I):
             result[key] = '<local value>'
         else:
             result[key] = redact_settings(item)
@@ -1309,16 +1427,22 @@ def migrate_pool(machine, apply=False, phase="all", export_path=None):
     before = read_json(t3_path, {})
     after = copy.deepcopy(before)
     instances = after.setdefault('providerInstances', {})
+    # The one-time menu reset belongs to the legacy mixed-provider migration;
+    # once that is done, menus the user sets in T3 are left alone.
+    legacy = any(name.startswith('claude-mixed-') for name in [
+        *instances, *after.get('providerModelPreferences', {}),
+        *(f.get('provider', '') for f in after.get('favorites', []))])
     for name in ('claude-mixed-a', 'claude-mixed-b'):
         instances.pop(name, None)
-    instances['claudeAgent'] = {'driver': 'claudeAgent', 'enabled': True, 'environment': [],
-        'config': {'binaryPath': 'claude', 'homePath': '', 'customModels': [], 'launchArgs': '', 'autoCompactWindow': ''}}
+    # Only the pool-owned claudeAgent fields (native binary, normal home, no
+    # provider env); fields such as usageAccess stay as the user set them.
+    merge_provider_instance(instances, 'claudeAgent', provider_profiles()['claudeAgent'])
     after['defaultModelSelection'] = model_defaults()['t3']['defaultModelSelection']
     after.setdefault('usageLimitSources', {})['local-cliproxy'] = {
         'kind':'cliproxy', 'url':'http://127.0.0.1:8317', 'managementKey': before.get('usageLimitSources', {}).get('local-cliproxy', {}).get('managementKey')
             if before.get('usageLimitSources', {}).get('local-cliproxy', {}).get('managementKey') == '\u2022' * 6
             else key, 'enabled':True}
-    after = pooled_model_preferences(after)
+    after = pooled_model_preferences(after, reset_claude_menu=legacy)
     changes.append((t3_path, before, after))
     client = HOME_DIR / '.t3/userdata/client-settings.json'
     before = read_json(client, {}); after = copy.deepcopy(before)
@@ -1331,7 +1455,8 @@ def migrate_pool(machine, apply=False, phase="all", export_path=None):
             after.get('providerModelPreferences', {}).pop(name, None)
         favorite = {'provider':'claudeAgent','model':'claude-opus-5-5'}
         if favorite not in after['favorites']: after['favorites'].append(favorite)
-        after.setdefault('providerModelPreferences', {}).pop('claudeAgent', None)
+        if legacy:
+            after.setdefault('providerModelPreferences', {}).pop('claudeAgent', None)
     changes.append((client,before,after))
     if export_path is not None:
         # Only changed top-level fields: root applies through authenticated RPC.

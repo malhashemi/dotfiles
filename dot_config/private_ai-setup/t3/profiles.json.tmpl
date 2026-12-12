@@ -1,1 +1,77 @@
-{"claudeAgent":{"driver":"claudeAgent","enabled":true,"environment":[],"config":{"binaryPath":"claude","homePath":"","customModels":[],"launchArgs":"","autoCompactWindow":""}}}
+{
+  "claudeAgent": {
+    "set": {
+      "driver": "claudeAgent",
+      "enabled": true,
+      "environment": [],
+      "config": {
+        "binaryPath": "claude",
+        "homePath": ""
+      }
+    },
+    "seed": {
+      "config": {
+        "customModels": [],
+        "launchArgs": "",
+        "autoCompactWindow": ""
+      }
+    }
+  },
+  "codex": {
+    "seed": {
+      "driver": "codex",
+      "enabled": true,
+      "config": {
+        "binaryPath": "codex"
+      },
+      "environment": []
+    }
+  },
+  "grok": {
+    "seed": {
+      "driver": "grok",
+      "enabled": true,
+      "config": {
+        "binaryPath": "grok"
+      },
+      "environment": []
+    }
+  },
+  "cursor": {
+    "set": {
+      "driver": "cursor",
+      "enabled": true
+    },
+    "platforms": {
+      "darwin": {
+        "seed": {
+          "config": {
+            "binaryPath": "cursor-agent"
+          }
+        }
+      }
+    }
+  },
+  "antigravity": {
+    "set": {
+      "driver": "antigravity",
+      "enabled": true
+    },
+    "seed": {
+      "displayName": "Antigravity"
+    }
+  },
+  "opencode": {
+    "set": {
+      "enabled": false
+    },
+    "seed": {
+      "driver": "opencode",
+      "config": {
+        "binaryPath": "opencode",
+        "serverUrl": "",
+        "customModels": []
+      }
+    }
+  }
+}
