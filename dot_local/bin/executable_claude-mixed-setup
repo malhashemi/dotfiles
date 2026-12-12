@@ -987,6 +987,11 @@ def main():
     args = parser.parse_args()
     if args.models_only and not (args.t3_diff or args.apply_t3_changes):
         parser.error('--models-only requires --t3-diff or --apply-t3-changes')
+    if args.install or args.t3_diff or args.apply_t3_changes:
+        # Retired routes: they set up mixed T3 providers that no longer exist.
+        # Refused before any package install, service or file write.
+        parser.error('retired with the pooled setup; use ai-setup --install, --t3-diff or '
+                     '--apply-t3-changes instead. Nothing was installed or changed.')
     machine = machine_settings(args.headless)
     os.umask(0o077)
     if args.proxy_diff:

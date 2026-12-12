@@ -177,22 +177,31 @@ every field their profile does not own (for example `usageAccess`, display
 names and custom models); favorites, model menus and keybindings the user adds
 are never removed or reordered; keys such as `guestSharingEnabled` that no
 input names are left as each machine has them. T3 keybindings list only
-deliberate overrides, not the app's defaults; `retired` removes only exact
-key/command/condition matches this setup wrote earlier. `mcpGatewayEnabled` is
+deliberate overrides, not the app's defaults; a missing shared shortcut goes
+before any existing rule for the same key (T3 lets the last match win, so the
+user's rules keep winning); `retired` removes only exact key/command/condition
+matches this setup wrote earlier. `mcpGatewayEnabled` is
 set only when the local chezmoi answer `ai.t3_mcp_gateway` is `true` or `false`.
-CLI TOML values that already match are left exactly as written, and a changed
-line keeps its inline comment.
+CLI TOML values that already match are left exactly as written (an unchanged
+file keeps its exact bytes); a changed line keeps its inline comment. Quoted
+table headers and single-line inline tables are supported. A fresh `--install`
+creates `~/.claude/settings.json` with the shared preferences.
 
-`--cli-diff` also lists each applicable `Claude plugin replacement` and the
-plugin steps (`claude plugin marketplace add`, `install`, and `uninstall` of a
-replaced ID) that `--apply-cli-changes` and a fresh `--install` run at user
-scope; a project- or local-scope install does not count as installed. Only the
-IDs in `claudePlugins.enabled` are managed; a `replace` entry swaps exactly its
-`from` ID for its `to` ID. Every other plugin keeps its state.
+`--cli-diff` also lists the ordered Claude plugin steps that
+`--apply-cli-changes` and a fresh `--install` run at user scope: add a missing
+marketplace and check it is registered from the expected source; install a
+missing plugin and check it is registered at user scope (a project- or
+local-scope install does not count); enable it; only then, for a `replace`
+entry, uninstall exactly its `from` ID and remove its `enabledPlugins` entry.
+Any failure stops there with the previous plugins still enabled. A managed
+marketplace registered or declared with another source stops before anything
+is installed (`STOP:` in the preview). Only the IDs in `claudePlugins.enabled`
+are managed; every other plugin keeps its state.
 
 The legacy `claude-mixed-setup` launcher no longer manages T3 settings: its
 per-account provider profiles were retired with the pooled setup, so its T3
-commands stop with a message pointing to `ai-setup`.
+commands and its `--install` are refused before anything is installed or
+written, with a message pointing to `ai-setup`.
 
 The helper is `~/.local/bin/ai-setup`. The proxy directory holds live
 connection settings and credentials, while private historical backups belong

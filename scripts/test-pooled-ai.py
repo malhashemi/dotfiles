@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import types
@@ -351,6 +352,43 @@ class PoolTests(unittest.TestCase):
         bindings={p.name:a for p,_,a in self.setup.planned_t3({'role':'headless'})}['keybindings.json']
         for kept in (mine,panel,jump,other,scoped): self.assertIn(kept,bindings)
         self.assertNotIn(stale,bindings)
+    def test_shared_binding_goes_before_user_rule_for_same_key(self):
+        modifier='ctrl' if sys.platform=='darwin' else 'mod'
+        override={'key':modifier+'+2','command':'custom.second','when':'editorFocus'}
+        self.write(self.home/'.t3/userdata/keybindings.json',[{'key':'x','command':'y'},override])
+        bindings={p.name:a for p,_,a in self.setup.planned_t3({'role':'headless'})}['keybindings.json']
+        shared={'key':modifier+'+2','command':'thread.jump.2'}
+        self.assertLess(bindings.index(shared),bindings.index(override))
+    def marketplaces(self):
+        return json.loads((self.setup.INPUTS/'cli-preferences.json').read_text())['claudePlugins']['marketplaces']
+    def registry(self,name,default):
+        path=self.home/'.claude/plugins'/name
+        return self.pool.read(path) if path.exists() else default
+    def fake_claude(self,fail=None,register=True):
+        """A stand-in for `claude plugin ...` that updates the plugin registry like the CLI."""
+        calls=[];repos={s['repo']:n for n,s in self.marketplaces().items()}
+        def run(args,**kw):
+            args=[str(a) for a in args][1:];calls.append(args)
+            if fail and fail in args:raise subprocess.CalledProcessError(1,['claude',*args])
+            settings=self.registry('../settings.json',{})
+            if args[:3]==['plugin','marketplace','add']:
+                known=self.registry('known_marketplaces.json',{});known[repos[args[3]]]={'source':{'source':'github','repo':args[3]}}
+                self.write(self.home/'.claude/plugins/known_marketplaces.json',known)
+            elif args[:2]==['plugin','install'] and register:
+                data=self.registry('installed_plugins.json',{'plugins':{}});data['plugins'][args[2]]=[{'scope':'user'}]
+                self.write(self.home/'.claude/plugins/installed_plugins.json',data)
+                settings.setdefault('enabledPlugins',{})[args[2]]=True;self.write(self.home/'.claude/settings.json',settings)
+            elif args[:2]==['plugin','uninstall']:
+                data=self.registry('installed_plugins.json',{'plugins':{}});data['plugins'].pop(args[2],None)
+                self.write(self.home/'.claude/plugins/installed_plugins.json',data)
+                settings.get('enabledPlugins',{}).pop(args[2],None);self.write(self.home/'.claude/settings.json',settings)
+        self.setup.run=run;self.setup.ensure_hook_runtime=lambda:None
+        fake=self.home/'bin/claude';fake.parent.mkdir(exist_ok=True);fake.write_text('')
+        return calls,patch.object(self.setup.shutil,'which',lambda name,**kw:str(fake) if name=='claude' else None)
+    def arch_like_plugins(self):
+        self.write(self.home/'.claude/settings.json',{'enabledPlugins':{'expo@anthropic-plugin-directory':True,'onlay@onlay':True}})
+        self.write(self.home/'.claude/plugins/installed_plugins.json',{'plugins':{'expo@anthropic-plugin-directory':[{'scope':'user'}],'onlay@onlay':[{'scope':'user'}]}})
+        self.write(self.home/'.claude/plugins/known_marketplaces.json',{'onlay':{'source':self.marketplaces()['onlay']}})
     def test_cli_plan_plugins_and_preferences(self):
         self.write(self.home/'.claude/settings.json',{'model':'opus[1m]','enabledPlugins':{'expo@anthropic-plugin-directory':True,'example-skills@anthropic-agent-skills':False,'typescript-lsp@claude-plugins-official':True},
                    'modelSettings':{'claude-fable-5-1':{'effortLevel':'high'}},'env':{'KEEP':'yes'}})
@@ -358,31 +396,78 @@ class PoolTests(unittest.TestCase):
         (self.home/'.grok').mkdir();(self.home/'.grok/config.toml').write_text('[models]\ndefault_reasoning_effort = "medium"\n')
         self.write(self.home/'.claude/plugins/installed_plugins.json',{'plugins':{'expo@anthropic-plugin-directory':[{'scope':'user'}],
             'onlay@onlay':[{'scope':'user'}],'playground@claude-plugins-official':[{'scope':'project'}],'example-skills@anthropic-agent-skills':[{'scope':'user'}]}})
-        self.write(self.home/'.claude/plugins/known_marketplaces.json',{'onlay':{}})
+        self.write(self.home/'.claude/plugins/known_marketplaces.json',{'onlay':{'source':self.marketplaces()['onlay']}})
         plan={p.name:b for p,_,b in self.setup.planned_cli()}
         claude=json.loads(plan['settings.json'])
         self.assertEqual(claude['model'],'opus');self.assertFalse(claude['idleCompaction'])
         self.assertEqual(claude['modelSettings']['claude-opus-5-5']['autoCompactWindow'],1000000);self.assertIn('claude-fable-5-1',claude['modelSettings'])
         self.assertEqual(claude['env']['CLAUDE_CODE_AUTO_COMPACT_WINDOW'],'1000000');self.assertEqual(claude['env']['KEEP'],'yes')
-        plugins=claude['enabledPlugins'];self.assertNotIn('expo@anthropic-plugin-directory',plugins)
-        self.assertTrue(plugins['expo@claude-plugins-official']);self.assertFalse(plugins['example-skills@anthropic-agent-skills']);self.assertTrue(plugins['typescript-lsp@claude-plugins-official'])
+        plugins=claude['enabledPlugins']
+        # Settings never drop the old expo nor enable plugins that are not installed yet.
+        self.assertTrue(plugins['expo@anthropic-plugin-directory']);self.assertNotIn('expo@claude-plugins-official',plugins)
+        self.assertNotIn('playground@claude-plugins-official',plugins);self.assertTrue(plugins['onlay@onlay'])
+        self.assertFalse(plugins['example-skills@anthropic-agent-skills']);self.assertTrue(plugins['typescript-lsp@claude-plugins-official'])
         import tomllib
         codex=tomllib.loads([b for p,_,b in self.setup.planned_cli() if p.parent.name=='.codex'][0])
         self.assertEqual(codex['model'],'gpt-6.3-astra');self.assertEqual(codex['features'],{'hooks':True,'realtime_conversation':True});self.assertEqual(codex['tui'],{'theme':'x'})
         grok=tomllib.loads([b for p,_,b in self.setup.planned_cli() if p.parent.name=='.grok'][0])
         self.assertEqual(grok['models']['default_reasoning_effort'],'high');self.assertTrue(grok['subagents']['toggle']['grok-build'])
-        steps=[' '.join(s) for s in self.setup.planned_claude_plugin_steps()]
-        self.assertIn('claude plugin marketplace add anthropics/skills',steps);self.assertNotIn('claude plugin install onlay@onlay --scope user',steps)
-        self.assertIn('claude plugin uninstall expo@anthropic-plugin-directory --scope user',steps)
-        self.assertIn('claude plugin install playground@claude-plugins-official --scope user',steps)
-        self.assertEqual([s for s in steps if 'uninstall' in s],['claude plugin uninstall expo@anthropic-plugin-directory --scope user'])
-        self.assertEqual(self.setup.planned_claude_plugin_replacements(),[{'from':'expo@anthropic-plugin-directory','to':'expo@claude-plugins-official'}])
-        self.assertLess(steps.index('claude plugin install expo@claude-plugins-official --scope user'),steps.index('claude plugin uninstall expo@anthropic-plugin-directory --scope user'))
+        problems,steps=self.setup.claude_plugin_plan();self.assertEqual(problems,[])
+        joined='\n'.join(steps)
+        self.assertIn('claude plugin marketplace add anthropics/skills',joined);self.assertNotIn('install onlay@onlay',joined)
+        self.assertIn('claude plugin install playground@claude-plugins-official --scope user',joined)
+        replace=[s for s in steps if s.startswith('replace ')];self.assertEqual(len(replace),1)
+        self.assertIn('expo@anthropic-plugin-directory -> expo@claude-plugins-official',replace[0])
+        self.assertLess(joined.index('install expo@claude-plugins-official'),joined.index('replace '))
+        self.assertNotIn('example-skills',joined);self.assertNotIn('typescript-lsp',joined)
+    def test_plugin_replacement_runs_last_after_verification(self):
+        self.arch_like_plugins();calls,which=self.fake_claude()
+        with which:self.setup.reconcile_claude_plugins()
+        installs=[c for c in calls if c[:2]==['plugin','install']];uninstalls=[c for c in calls if c[:2]==['plugin','uninstall']]
+        self.assertEqual(uninstalls,[['plugin','uninstall','expo@anthropic-plugin-directory','--scope','user']])
+        self.assertEqual(calls[-1],uninstalls[0]);self.assertIn(['plugin','install','expo@claude-plugins-official','--scope','user'],installs)
+        enabled=self.registry('../settings.json',{})['enabledPlugins']
+        self.assertNotIn('expo@anthropic-plugin-directory',enabled);self.assertTrue(enabled['expo@claude-plugins-official'])
+    def test_failed_or_unregistered_install_keeps_old_plugin(self):
+        for kwargs in ({'fail':'expo@claude-plugins-official'},{'register':False}):
+            self.arch_like_plugins();calls,which=self.fake_claude(**kwargs)
+            with which,self.assertRaises(ValueError):self.setup.reconcile_claude_plugins()
+            self.assertFalse([c for c in calls if c[:2]==['plugin','uninstall']])
+            self.assertTrue(self.registry('../settings.json',{})['enabledPlugins']['expo@anthropic-plugin-directory'])
+            shutil.rmtree(self.home/'bin')
+    def test_marketplace_source_mismatch_stops_before_installing(self):
+        self.arch_like_plugins()
+        self.write(self.home/'.claude/plugins/known_marketplaces.json',{'onlay':{'source':{'source':'github','repo':'someone-else/onlay'}}})
+        calls,which=self.fake_claude()
+        with which,self.assertRaisesRegex(ValueError,'marketplace onlay'):self.setup.reconcile_claude_plugins()
+        self.assertEqual(calls,[]);self.assertTrue(self.setup.claude_plugin_plan()[0])
+    def test_fresh_install_writes_shared_claude_settings_and_plugins(self):
+        calls,which=self.fake_claude()
+        for name in ('install_packages','configure_proxy_headers','configure_t3','setup_service','show_t3_remote_access','install_quota_router'):
+            setattr(self.setup,name,lambda *a,**k:False)
+        self.setup.service_host=lambda machine:None
+        with which,patch.object(sys,'argv',['ai-setup','--install']),contextlib.redirect_stdout(io.StringIO()):self.setup.main()
+        settings=self.registry('../settings.json',{})
+        self.assertEqual(settings['model'],'opus');self.assertFalse(settings['idleCompaction'])
+        self.assertEqual(settings['modelSettings']['claude-opus-5-5']['autoCompactWindow'],1000000)
+        self.assertEqual(settings['env']['ANTHROPIC_AUTH_TOKEN'],'fixture-client');self.assertTrue(settings['enabledPlugins']['onlay@onlay'])
+        self.assertIn(['plugin','install','onlay@onlay','--scope','user'],calls)
     def test_toml_merge_skips_matching_values_and_keeps_comments(self):
         text='model = "gpt-6.3-astra"  # pinned\nmodel_reasoning_effort = "high" # mine # still\nurl = "a#b"\n'
         out=self.setup.merge_toml(text,{'model':'gpt-6.3-astra','model_reasoning_effort':'xhigh','url':'a#b'})
         self.assertEqual(out,'model = "gpt-6.3-astra"  # pinned\nmodel_reasoning_effort = "xhigh" # mine # still\nurl = "a#b"\n')
         self.assertEqual(self.setup.merge_toml(text,{'model':'gpt-6.3-astra'}),text)
+        bare='model = "a"'
+        self.assertEqual(self.setup.merge_toml(bare,{'model':'a'}),bare)
+        quoted='[ "features" ] # flags\nhooks = false\n\n[tui]\nx = 1\n'
+        self.assertEqual(self.setup.merge_toml(quoted,{'features':{'hooks':True,'realtime_conversation':True}}),
+                         '[ "features" ] # flags\nhooks = true\nrealtime_conversation = true\n\n[tui]\nx = 1\n')
+        inline='[ui]\ntheme = "auto"\nsubagents = { toggle = { other = true } } # keep\n'
+        import tomllib
+        out=self.setup.merge_toml(inline,{'ui':{'subagents':{'toggle':{'grok-build':True}}}})
+        self.assertEqual(tomllib.loads(out)['ui']['subagents']['toggle'],{'other':True,'grok-build':True});self.assertIn('# keep',out)
+        root_inline='subagents = { toggle = { grok-build = false } }\n'
+        self.assertEqual(tomllib.loads(self.setup.merge_toml(root_inline,{'subagents':{'toggle':{'grok-build':True}}})),{'subagents':{'toggle':{'grok-build':True}}})
     def test_client_plan_removes_retired_keys_only(self):
         self.write(self.home/'.t3/userdata/client-settings.json',{'planModeEnabled':False,'legacySidebarEnabled':False,'boringSidebarEnabled':True,'custom':1})
         client={p.name:a for p,_,a in self.setup.planned_t3({'role':'desktop'})}['client-settings.json']
@@ -396,18 +481,13 @@ class PoolTests(unittest.TestCase):
         server=self.pool.read(self.home/'.t3/userdata/settings.json')
         self.assertIn(keep,server['favorites']);self.assertEqual(server['providerModelPreferences']['claudeAgent'],{'hidden':['x']})
         self.assertIn('claude-mixed-extra',server['providerModelPreferences'])
-    def test_fresh_cli_setup_reconciles_plugins(self):
-        calls=[]
-        self.setup.ensure_hook_runtime=lambda:None
-        self.setup.run=lambda args,**kw:calls.append([str(a) for a in args])
-        fake=self.home/'bin/claude';fake.parent.mkdir();fake.write_text('')
-        with patch.object(self.setup.shutil,'which',lambda name,**kw:str(fake) if name=='claude' else None),contextlib.redirect_stdout(io.StringIO()):
-            self.setup.configure_cli()
-        self.assertIn([str(fake),'plugin','install','onlay@onlay','--scope','user'],calls)
-        self.assertTrue(json.loads((self.home/'.claude/settings.json').read_text())['enabledPlugins']['onlay@onlay'])
     def test_legacy_mixed_setup_t3_commands_are_retired(self):
         legacy=load('legacy',SOURCE/'dot_local/bin/executable_claude-mixed-setup')
         with self.assertRaisesRegex(ValueError,'no longer manages T3'):legacy.planned_t3({})
+        def forbidden(*a,**k):raise AssertionError('retired route must not install or write')
+        legacy.install_packages=legacy.ensure_runtime=legacy.machine_settings=forbidden
+        for route in ('--install','--t3-diff','--apply-t3-changes'):
+            with patch.object(sys,'argv',['claude-mixed-setup',route]),self.assertRaises(SystemExit),contextlib.redirect_stderr(io.StringIO()):legacy.main()
     def test_proxy_guard_detects_process_and_endpoint(self):
         guard=load('guard',SOURCE/'dot_local/bin/executable_cpapi');guard.ROOT=self.root
         with patch.object(guard.subprocess,'run',return_value=types.SimpleNamespace(stdout='/usr/bin/CLIProxyAPI\n')):

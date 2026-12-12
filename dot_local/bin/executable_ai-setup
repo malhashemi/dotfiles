@@ -135,52 +135,109 @@ def toml_inline_comment(rest):
     return ''
 
 
-def merge_toml(text, selected):
-    """Edit selected scalar settings, preserving all other TOML and comments.
+TOML_BARE = re.compile(r'[A-Za-z0-9_-]+')
+TOML_KEY = r'(?:[A-Za-z0-9_-]+|"(?:[^"\\]|\\.)*"|\x27[^\x27]*\x27)'
+TOML_ASSIGNMENT = re.compile(r'^\s*(' + TOML_KEY + r'(?:\s*\.\s*' + TOML_KEY + r')*)\s*=')
+TOML_HEADER = re.compile(r'^\s*(\[\[?)\s*(' + TOML_KEY + r'(?:\s*\.\s*' + TOML_KEY + r')*)\s*(\]\]?)\s*(?:#.*)?$')
 
-    Validate the complete parsed result, so unusual TOML formatting can never
-    silently change an unrelated table, credential or project trust record.
+
+def toml_key_parts(text):
+    """('a', 'b c') for a dotted TOML key such as `a . "b c"`."""
+    return tuple(json.loads(part) if part.startswith('"') else part.strip("'")
+                 for part in re.findall(TOML_KEY, text))
+
+
+def toml_value(value):
+    if isinstance(value, bool):
+        return 'true' if value else 'false'
+    if isinstance(value, (int, float)):
+        return repr(value)
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, list):
+        return '[' + ', '.join(toml_value(v) for v in value) + ']'
+    if isinstance(value, dict):
+        if not value:
+            return '{}'
+        return '{ ' + ', '.join((k if TOML_BARE.fullmatch(k) else json.dumps(k, ensure_ascii=False)) +
+                                ' = ' + toml_value(v) for k, v in value.items()) + ' }'
+    raise ValueError('Unsupported TOML value: ' + repr(value))
+
+
+def merge_toml(text, selected):
+    """Edit selected settings in place, preserving all other TOML and comments.
+
+    Values that already match are left exactly as written (no change returns
+    the original text). Tables may use quoted or spaced headers, dotted keys or
+    single-line inline tables; an inline table holding a changed value is
+    rewritten on its own line. The complete parsed result is validated, so an
+    unusual layout can never silently change an unrelated table, credential or
+    project trust record.
     """
     before = tomllib.loads(text)
     expected = merge_preferences(before, selected)
+    if expected == before:
+        return text
     lines = text.splitlines(True)
-
-    def update(table, key, value):
-        nonlocal lines
-        start, end = 0, len(lines)
-        headers = [(i, line.strip().split('#', 1)[0].strip()) for i, line in enumerate(lines)
-                   if line.lstrip().startswith('[')]
-        if table:
-            found = [i for i, header in headers if header == '[' + table + ']']
-            if not found:
-                lines.extend(['\n[' + table + ']\n'])
-                start = len(lines)
-            else:
-                start = found[0] + 1
-            end = next((i for i, _ in headers if i >= start), len(lines))
-        else:
-            end = headers[0][0] if headers else len(lines)
-        rendered = json.dumps(value, ensure_ascii=False)
-        pattern = re.compile(r'^\s*(?:' + re.escape(key) + r'|"' + re.escape(key) + r'"|\x27' + re.escape(key) + r'\x27)\s*=')
-        for i in range(start, end):
-            match = pattern.match(lines[i])
-            if match:
-                # Keep the key as written and any inline comment after the value.
-                comment = toml_inline_comment(lines[i][match.end():])
-                lines[i] = lines[i][:match.end()] + ' ' + rendered + (' ' + comment if comment else '') + '\n'
-                return
-        lines.insert(end, key + ' = ' + rendered + '\n')
-
     if lines and not lines[-1].endswith('\n'):
         lines[-1] += '\n'
-    def visit(values, table='', present=before):
+
+    def sections():
+        """(table path or None for an array of tables, first body line, end)."""
+        heads = []
+        for i, line in enumerate(lines):
+            match = TOML_HEADER.match(line)
+            if match and len(match.group(1)) == len(match.group(3)):
+                heads.append((i, toml_key_parts(match.group(2)) if match.group(1) == '[' else None))
+        bounds = [i for i, _ in heads] + [len(lines)]
+        return [((), 0, bounds[0])] + [(parts, i + 1, bounds[k + 1]) for k, (i, parts) in enumerate(heads)]
+
+    def lookup(path):
+        value = expected
+        for part in path:
+            value = value[part]
+        return value
+
+    def replace_value(i, match, value):
+        comment = toml_inline_comment(lines[i][match.end():])
+        lines[i] = lines[i][:match.end()] + ' ' + toml_value(value) + (' ' + comment if comment else '') + '\n'
+
+    def update(path):
+        for table, start, end in sections():
+            if table is None:
+                continue
+            for i in range(start, end):
+                match = TOML_ASSIGNMENT.match(lines[i])
+                if not match:
+                    continue
+                full = table + toml_key_parts(match.group(1))
+                if full == path:
+                    # Keep the key as written and any inline comment after the value.
+                    replace_value(i, match, lookup(path))
+                    return
+                if path[:len(full)] == full and lines[i][match.end():].lstrip().startswith('{'):
+                    # The value lives in a single-line inline table: rewrite that table.
+                    replace_value(i, match, lookup(full))
+                    return
+        table, key = path[:-1], path[-1]
+        assignment = (key if TOML_BARE.fullmatch(key) else json.dumps(key, ensure_ascii=False)) + ' = ' + toml_value(lookup(path)) + '\n'
+        found = [(start, end) for parts, start, end in sections() if parts == table]
+        if found:
+            start, end = found[0]
+            while end > start and not lines[end - 1].strip():
+                end -= 1
+            lines.insert(end, assignment)
+        else:
+            header = '.'.join(k if TOML_BARE.fullmatch(k) else json.dumps(k, ensure_ascii=False) for k in table)
+            lines.extend(['\n[' + header + ']\n', assignment])
+
+    def visit(values, path=(), present=before):
         present = present if isinstance(present, dict) else {}
         for key, value in values.items():
-            if isinstance(value, dict):
-                visit(value, '.'.join(filter(None, (table, key))), present.get(key))
+            if isinstance(value, dict) and isinstance(present.get(key, {}), dict):
+                visit(value, path + (key,), present.get(key))
             elif key not in present or present[key] != value:
-                # Values that already match are left exactly as written.
-                update(table, key, value)
+                update(path + (key,))
 
     visit(selected)
     result = ''.join(lines)
@@ -212,7 +269,7 @@ def planned_cli(hooks_only=False):
         'effortLevel': claude['effort'],
     })
     proposed = merge_claude_preferences(merge_preferences(inherited, existing), common)
-    proposed = merge_claude_plugins(proposed, preferences.get('claudePlugins', {}))
+    proposed = merge_claude_plugins(proposed, preferences.get('claudePlugins', {}), user_scope_plugins())
     if (ROOT / 'client-key').exists():
         proposed.setdefault('env', {}).update({
             'ANTHROPIC_BASE_URL': 'http://127.0.0.1:8317',
@@ -255,25 +312,28 @@ def claude_plugin_policy(plugins):
     return enabled, replacements
 
 
-def merge_claude_plugins(settings, plugins):
-    """Declare the shared marketplaces and enable the shared plugins.
+def merge_claude_plugins(settings, plugins, installed):
+    """Declare the shared marketplaces and enable shared plugins that are
+    already installed at user scope.
 
-    Only the listed IDs are touched. The single exception is an exact
-    `replace` pair, whose `from` entry gives way to its `to` plugin. Every
-    other plugin keeps its state, enabled or disabled.
+    Installing missing plugins and every replacement happen afterwards, in
+    order, in reconcile_claude_plugins; a replaced plugin is never touched
+    here. A marketplace already declared with a different source is left as
+    it is (the plugin plan reports it and stops). Nothing else is changed.
     """
     result = copy.deepcopy(settings)
     if not plugins:
         return result
-    enabled_ids, replacements = claude_plugin_policy(plugins)
+    enabled_ids, _ = claude_plugin_policy(plugins)
     known = result.setdefault('extraKnownMarketplaces', {})
     for name, source in plugins.get('marketplaces', {}).items():
-        known[name] = merge_preferences(known.get(name, {}), {'source': source})
+        declared = known.get(name, {}).get('source') if isinstance(known.get(name), dict) else None
+        if declared is None:
+            known[name] = merge_preferences(known.get(name, {}), {'source': source})
     enabled = result.setdefault('enabledPlugins', {})
     for plugin in enabled_ids:
-        enabled[plugin] = True
-    for item in replacements:
-        enabled.pop(item['from'], None)
+        if plugin in installed:
+            enabled[plugin] = True
     return result
 
 
@@ -284,65 +344,131 @@ def user_scope_plugins():
             if any(isinstance(e, dict) and e.get('scope') == 'user' for e in entries or [])}
 
 
-def planned_claude_plugin_steps():
-    """Commands that bring the shared plugins to user scope, from Claude's own
-    plugin registry. Nothing is run here."""
+def same_source(actual, expected):
+    return (isinstance(actual, dict) and actual.get('source') == expected.get('source')
+            and str(actual.get('repo', '')).lower() == str(expected.get('repo', '')).lower())
+
+
+def marketplace_problems(plugins):
+    """Managed marketplaces whose registered or declared source differs."""
+    registry = read_json(HOME_DIR / '.claude/plugins/known_marketplaces.json', {})
+    declared = read_json(HOME_DIR / '.claude/settings.json', {}).get('extraKnownMarketplaces', {})
+    problems = []
+    for name, expected in plugins.get('marketplaces', {}).items():
+        for where, entry in (('registered', registry.get(name)), ('declared in settings', declared.get(name))):
+            source = entry.get('source') if isinstance(entry, dict) else None
+            if entry is not None and not same_source(source, expected):
+                problems.append('Claude marketplace ' + name + ' is ' + where + ' with source ' +
+                                json.dumps(source) + ', expected ' + json.dumps(expected) +
+                                '; fix it by hand. No plugin was installed, enabled or replaced.')
+    return problems
+
+
+def claude_plugin_plan():
+    """The ordered plugin plan, for previews: (problems, steps). Read only."""
     plugins = read_json(INPUTS / 'cli-preferences.json').get('claudePlugins', {})
     if not plugins:
-        return []
+        return [], []
     enabled_ids, replacements = claude_plugin_policy(plugins)
-    known = read_json(HOME_DIR / '.claude/plugins/known_marketplaces.json', {})
+    problems = marketplace_problems(plugins)
+    if problems:
+        return problems, []
+    registry = read_json(HOME_DIR / '.claude/plugins/known_marketplaces.json', {})
     installed = user_scope_plugins()
+    enabled = read_json(HOME_DIR / '.claude/settings.json', {}).get('enabledPlugins', {})
     steps = []
     for name, source in plugins.get('marketplaces', {}).items():
-        if name not in known:
-            if source.get('source') != 'github' or not source.get('repo'):
-                raise ValueError('Only GitHub marketplace sources are supported: ' + name)
-            steps.append(['claude', 'plugin', 'marketplace', 'add', source['repo']])
+        if name not in registry:
+            steps.append('claude plugin marketplace add ' + source['repo'] + '  (then verify ' + name + ' points there)')
     for plugin in enabled_ids:
         if plugin not in installed:
-            steps.append(['claude', 'plugin', 'install', plugin, '--scope', 'user'])
+            steps.append('claude plugin install ' + plugin + ' --scope user  (then verify user-scope registration)')
+        if plugin not in installed or enabled.get(plugin) is not True:
+            steps.append('enable ' + plugin)
     for item in replacements:
-        # Removed only after its replacement is installed, and only at user scope.
-        if item['from'] in installed:
-            steps.append(['claude', 'plugin', 'uninstall', item['from'], '--scope', 'user'])
-    return steps
+        if item['from'] in installed or item['from'] in enabled:
+            steps.append('replace ' + item['from'] + ' -> ' + item['to'] + ': only after ' + item['to'] +
+                         ' is registered and enabled, ' + ('claude plugin uninstall ' + item['from'] + ' --scope user, '
+                         if item['from'] in installed else '') + 'remove its enabledPlugins entry')
+    return problems, steps
 
 
-def planned_claude_plugin_replacements():
-    """The exact replacement pairs that apply here (old ID enabled or installed)."""
+def save_claude_settings(change):
+    """Apply `change` to the current ~/.claude/settings.json atomically, with a backup."""
+    path = HOME_DIR / '.claude/settings.json'
+    before = path.read_text() if path.exists() else ''
+    settings = json.loads(before) if before else {}
+    after = change(copy.deepcopy(settings))
+    if after == settings:
+        return
+    archive = HOME_DIR / '.local/share/claude-archives' / ('plugins-' + secrets.token_hex(6))
+    if before:
+        write_new(archive / 'settings.json', before)
+    temp = path.with_name(path.name + '.mixed-setup-' + secrets.token_hex(4))
+    write_new(temp, json_text(after))
+    temp.replace(path)
+
+
+def reconcile_claude_plugins():
+    """Bring the shared plugins to user scope, in a safe order:
+    marketplace present and from the expected source -> plugin installed ->
+    registered at user scope -> enabled -> only then a replaced plugin is
+    uninstalled and its entry removed. Any failure stops with the previous
+    plugins still enabled."""
     plugins = read_json(INPUTS / 'cli-preferences.json').get('claudePlugins', {})
     if not plugins:
-        return []
-    _, replacements = claude_plugin_policy(plugins)
-    settings = read_json(HOME_DIR / '.claude/settings.json', {})
-    present = set(settings.get('enabledPlugins', {})) | user_scope_plugins()
-    return [item for item in replacements if item['from'] in present]
+        return
+    enabled_ids, replacements = claude_plugin_policy(plugins)
+    problems = marketplace_problems(plugins)
+    if problems:
+        raise ValueError('\n'.join(problems))
+    claude = shutil.which('claude') or str(HOME_DIR / '.local/bin/claude')
+    if not Path(claude).exists():
+        print('Claude Code is not installed; shared plugins were not installed.')
+        return
+    try:
+        for name, source in plugins.get('marketplaces', {}).items():
+            if name not in read_json(HOME_DIR / '.claude/plugins/known_marketplaces.json', {}):
+                run([claude, 'plugin', 'marketplace', 'add', source['repo']])
+            entry = read_json(HOME_DIR / '.claude/plugins/known_marketplaces.json', {}).get(name)
+            if not isinstance(entry, dict) or not same_source(entry.get('source'), source):
+                raise ValueError('Claude marketplace ' + name + ' is not registered from ' + json.dumps(source) +
+                                 '. No plugin was installed from it; previous plugins remain enabled.')
+        for plugin in enabled_ids:
+            if plugin not in user_scope_plugins():
+                run([claude, 'plugin', 'install', plugin, '--scope', 'user'])
+            if plugin not in user_scope_plugins():
+                raise ValueError(plugin + ' is not registered at user scope after installing; '
+                                 'nothing was replaced and previous plugins remain enabled.')
+        save_claude_settings(lambda s: {**s, 'enabledPlugins': {**s.get('enabledPlugins', {}),
+                                                                **{p: True for p in enabled_ids}}})
+        for item in replacements:
+            settings = read_json(HOME_DIR / '.claude/settings.json', {})
+            if item['to'] not in user_scope_plugins() or settings.get('enabledPlugins', {}).get(item['to']) is not True:
+                raise ValueError(item['to'] + ' is not installed and enabled; ' + item['from'] + ' was kept.')
+            if item['from'] in user_scope_plugins():
+                run([claude, 'plugin', 'uninstall', item['from'], '--scope', 'user'])
+
+            def drop(s, old=item['from']):
+                s.get('enabledPlugins', {}).pop(old, None)
+                return s
+            save_claude_settings(drop)
+    except subprocess.CalledProcessError as error:
+        raise ValueError('Claude plugin step failed (' + ' '.join(map(str, error.cmd[1:])) +
+                         '); later steps were skipped and previous plugins remain enabled.')
 
 
 def print_cli_diff():
     for path, before, after in planned_cli():
         parse = tomllib.loads if path.suffix == '.toml' else json.loads
         print_t3_diff([(path, parse(before) if before else {}, parse(after))])
-    for item in planned_claude_plugin_replacements():
-        print('Claude plugin replacement: ' + item['from'] + ' -> ' + item['to'])
-    steps = planned_claude_plugin_steps()
+    problems, steps = claude_plugin_plan()
+    for problem in problems:
+        print('STOP: ' + problem)
     if steps:
-        print('Claude plugin steps (user scope; run by --apply-cli-changes and fresh --install):')
+        print('Claude plugin steps, in order (user scope; run by --apply-cli-changes and fresh --install):')
         for step in steps:
-            print('  ' + ' '.join(step))
-
-
-def install_claude_plugins():
-    steps = planned_claude_plugin_steps()
-    if not steps:
-        return
-    claude = shutil.which('claude') or HOME_DIR / '.local/bin/claude'
-    if not Path(claude).exists():
-        print('Claude Code is not installed; shared plugins are declared in settings only.')
-        return
-    for step in steps:
-        run([claude, *step[1:]])
+            print('  ' + step)
 
 
 def configure_cli(allow_existing=False, hooks_only=False):
@@ -362,7 +488,13 @@ def configure_cli(allow_existing=False, hooks_only=False):
         print('Saved selected CLI preferences. Backups:', archive if archive.exists() else 'not needed')
     if not hooks_only:
         # Fresh setups (--install) and explicit applies both reconcile plugins.
-        install_claude_plugins()
+        try:
+            reconcile_claude_plugins()
+        except ValueError as error:
+            if allow_existing:
+                raise
+            # Fresh setup continues; previous plugins stay as they were.
+            print('Claude plugins not reconciled: ' + str(error))
 
 
 QUOTA_ROUTER_INSTALLER = 'install-quota-router'
@@ -475,13 +607,15 @@ def ensure_runtime():
 
     }
     write_new(ROOT / 'claude-settings.json', json_text({'env': env}))
-    # Fresh hooks-only settings already exist on many hosts. Merge only the
-    # required connection env; retain every unrelated user preference.
+    # A missing settings file is created by configure_cli with the shared
+    # preferences and this connection env. Fresh hooks-only settings already
+    # exist on many hosts: there only the required connection env is merged;
+    # every unrelated user preference is retained.
+    configure_cli()
     normal = HOME_DIR / '.claude/settings.json'
     current = read_json(normal, {})
     proposed = merge_preferences(current, {'env':env})
     if proposed != current: pool_helper()['save'](normal, proposed)
-    configure_cli()
     pool = pool_helper()
     write_new(ROOT / 'accounts.json', json_text(pool['inventory']()))
     (HOME_DIR / '.claude/plugins').mkdir(parents=True, exist_ok=True)
@@ -957,7 +1091,13 @@ def planned_t3(machine):
     result = [b for b in result if identity(b) not in retired_bindings]
     for binding in bindings:
         if binding not in result:
-            result.append(copy.deepcopy(binding))
+            # T3 lets the last matching rule win: a shared rule goes before any
+            # existing rule for the same key, so the user's rules keep winning.
+            same_key = next((i for i, b in enumerate(result) if b.get('key') == binding['key']), None)
+            if same_key is None:
+                result.append(copy.deepcopy(binding))
+            else:
+                result.insert(same_key, copy.deepcopy(binding))
     changes.append((path, current, result))
     if machine.get('role') != 'headless':
         path = state / 'client-settings.json'
