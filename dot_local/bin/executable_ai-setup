@@ -222,7 +222,21 @@ def merge_toml(text, selected):
         table, key = path[:-1], path[-1]
         assignment = (key if TOML_BARE.fullmatch(key) else json.dumps(key, ensure_ascii=False)) + ' = ' + toml_value(lookup(path)) + '\n'
         found = [(start, end) for parts, start, end in sections() if parts == table]
-        if found:
+        implied = None
+        if not found:
+            # The table may exist only through dotted keys (`features . "hooks" = false`):
+            # add the new key the same way, next to its sibling.
+            for parts, start, end in sections():
+                for i in range(start, end) if parts is not None else ():
+                    match = TOML_ASSIGNMENT.match(lines[i])
+                    keys = toml_key_parts(match.group(1)) if match else ()
+                    if len(keys) > 1 and (parts + keys)[:len(table)] == table and len(parts) < len(table):
+                        implied = (i, parts)
+        if implied:
+            i, parts = implied
+            dotted = '.'.join(k if TOML_BARE.fullmatch(k) else json.dumps(k, ensure_ascii=False) for k in path[len(parts):])
+            lines.insert(i + 1, dotted + ' = ' + toml_value(lookup(path)) + '\n')
+        elif found:
             start, end = found[0]
             while end > start and not lines[end - 1].strip():
                 end -= 1
@@ -325,6 +339,9 @@ def merge_claude_plugins(settings, plugins, installed):
     if not plugins:
         return result
     enabled_ids, _ = claude_plugin_policy(plugins)
+    if marketplace_problems(plugins, settings.get('extraKnownMarketplaces', {})):
+        # A managed marketplace has another source: change no plugin setting.
+        return result
     known = result.setdefault('extraKnownMarketplaces', {})
     for name, source in plugins.get('marketplaces', {}).items():
         declared = known.get(name, {}).get('source') if isinstance(known.get(name), dict) else None
@@ -349,10 +366,11 @@ def same_source(actual, expected):
             and str(actual.get('repo', '')).lower() == str(expected.get('repo', '')).lower())
 
 
-def marketplace_problems(plugins):
+def marketplace_problems(plugins, declared=None):
     """Managed marketplaces whose registered or declared source differs."""
     registry = read_json(HOME_DIR / '.claude/plugins/known_marketplaces.json', {})
-    declared = read_json(HOME_DIR / '.claude/settings.json', {}).get('extraKnownMarketplaces', {})
+    if declared is None:
+        declared = read_json(HOME_DIR / '.claude/settings.json', {}).get('extraKnownMarketplaces', {})
     problems = []
     for name, expected in plugins.get('marketplaces', {}).items():
         for where, entry in (('registered', registry.get(name)), ('declared in settings', declared.get(name))):
@@ -424,8 +442,7 @@ def reconcile_claude_plugins():
         raise ValueError('\n'.join(problems))
     claude = shutil.which('claude') or str(HOME_DIR / '.local/bin/claude')
     if not Path(claude).exists():
-        print('Claude Code is not installed; shared plugins were not installed.')
-        return
+        raise ValueError('Claude Code is not installed; shared plugins were not installed.')
     try:
         for name, source in plugins.get('marketplaces', {}).items():
             if name not in read_json(HOME_DIR / '.claude/plugins/known_marketplaces.json', {}):
@@ -456,6 +473,9 @@ def reconcile_claude_plugins():
     except subprocess.CalledProcessError as error:
         raise ValueError('Claude plugin step failed (' + ' '.join(map(str, error.cmd[1:])) +
                          '); later steps were skipped and previous plugins remain enabled.')
+    except OSError as error:
+        raise ValueError('Claude Code could not be launched (' + str(error) +
+                         '); no plugin step ran past this point and previous plugins remain enabled.')
 
 
 def print_cli_diff():
@@ -472,6 +492,10 @@ def print_cli_diff():
 
 
 def configure_cli(allow_existing=False, hooks_only=False):
+    plugins = read_json(INPUTS / 'cli-preferences.json').get('claudePlugins', {})
+    if allow_existing and not hooks_only and plugins and marketplace_problems(plugins):
+        # Checked before anything is written, enabled, installed or removed.
+        raise ValueError('\n'.join(marketplace_problems(plugins)))
     changes = [(p, a, b) for p, a, b in planned_cli(hooks_only) if allow_existing or not p.exists()]
     ensure_hook_runtime()
     archive = HOME_DIR / '.local/share/claude-archives' / ('preferences-' + secrets.token_hex(6))
@@ -1036,6 +1060,42 @@ def merge_provider_instance(instances, name, profile):
         instances[name] = merge_preferences(current, profile['set'])
 
 
+def t3_chord(key):
+    """A key string as T3 resolves it (its keybinding parser): case-insensitive,
+    `control`/`ctrl`, `cmd`/`meta`, `option`/`alt`, any modifier order, `space`
+    and `esc` aliases, and `mod` as Cmd on macOS, Ctrl elsewhere. Unparsable
+    strings compare as written."""
+    parts = [p.strip() for p in str(key).lower().split('+')]
+    trailing = 0
+    while parts and parts[-1] == '':
+        trailing += 1
+        parts.pop()
+    if trailing == 2:
+        parts.append('+')
+    elif trailing:
+        return ('raw', key)
+    if not parts or any(not p for p in parts):
+        return ('raw', key)
+    meta = ctrl = shift = alt = False
+    name = None
+    for part in parts:
+        if part in ('cmd', 'meta'):
+            meta = True
+        elif part in ('ctrl', 'control'):
+            ctrl = True
+        elif part == 'shift':
+            shift = True
+        elif part in ('alt', 'option'):
+            alt = True
+        elif part == 'mod':
+            meta, ctrl = (True, ctrl) if sys.platform == 'darwin' else (meta, True)
+        elif name is None and not re.search(r'\s', part):
+            name = {'space': ' ', 'esc': 'escape'}.get(part, part)
+        else:
+            return ('raw', key)
+    return ('raw', key) if name is None else (name, meta, ctrl, shift, alt)
+
+
 def planned_t3(machine):
     state = HOME_DIR / '.t3/userdata'
     preferences = read_json(INPUTS / 't3/preferences.json')
@@ -1089,11 +1149,17 @@ def planned_t3(machine):
     # exactly on key, command and condition; user shortcuts are never removed.
     retired_bindings = {identity(b) for b in spec.get('retired', [])} - identities
     result = [b for b in result if identity(b) not in retired_bindings]
+    def covered(binding):
+        chord = t3_chord(binding['key'])
+        return any(b.get('command') == binding['command'] and b.get('when', '') == binding.get('when', '')
+                   and t3_chord(b.get('key', '')) == chord for b in result)
+
     for binding in bindings:
-        if binding not in result:
+        if binding not in result and not covered(binding):
             # T3 lets the last matching rule win: a shared rule goes before any
             # existing rule for the same key, so the user's rules keep winning.
-            same_key = next((i for i, b in enumerate(result) if b.get('key') == binding['key']), None)
+            chord = t3_chord(binding['key'])
+            same_key = next((i for i, b in enumerate(result) if t3_chord(b.get('key', '')) == chord), None)
             if same_key is None:
                 result.append(copy.deepcopy(binding))
             else:

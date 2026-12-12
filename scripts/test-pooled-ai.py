@@ -481,6 +481,46 @@ class PoolTests(unittest.TestCase):
         server=self.pool.read(self.home/'.t3/userdata/settings.json')
         self.assertIn(keep,server['favorites']);self.assertEqual(server['providerModelPreferences']['claudeAgent'],{'hidden':['x']})
         self.assertIn('claude-mixed-extra',server['providerModelPreferences'])
+    def test_marketplace_mismatch_on_apply_changes_nothing(self):
+        self.write(self.home/'.claude/settings.json',{'enabledPlugins':{'onlay@onlay':False},'model':'old'})
+        self.write(self.home/'.claude/plugins/installed_plugins.json',{'plugins':{'onlay@onlay':[{'scope':'user'}]}})
+        self.write(self.home/'.claude/plugins/known_marketplaces.json',{'onlay':{'source':{'source':'github','repo':'someone-else/onlay'}}})
+        before=(self.home/'.claude/settings.json').read_bytes();calls,which=self.fake_claude()
+        with which,self.assertRaisesRegex(ValueError,'marketplace onlay'):self.setup.configure_cli(allow_existing=True)
+        self.assertEqual((self.home/'.claude/settings.json').read_bytes(),before);self.assertEqual(calls,[])
+        planned=json.loads([b for p,_,b in self.setup.planned_cli() if p.name=='settings.json'][0])
+        self.assertFalse(planned['enabledPlugins']['onlay@onlay'])
+    def test_claude_launch_failures(self):
+        self.setup.ensure_hook_runtime=lambda:None
+        def broken(args,**kw):raise OSError(8,'Exec format error')
+        self.setup.run=broken
+        fake=self.home/'bin/claude';fake.parent.mkdir();fake.write_text('')
+        with patch.object(self.setup.shutil,'which',lambda name,**kw:str(fake) if name=='claude' else None):
+            out=io.StringIO()
+            with contextlib.redirect_stdout(out):self.setup.configure_cli()
+            self.assertIn('could not be launched',out.getvalue())
+            with self.assertRaisesRegex(ValueError,'could not be launched'),contextlib.redirect_stdout(io.StringIO()):
+                self.setup.configure_cli(allow_existing=True)
+        with patch.object(self.setup.shutil,'which',lambda name,**kw:None),self.assertRaisesRegex(ValueError,'not installed'),contextlib.redirect_stdout(io.StringIO()):
+            self.setup.configure_cli(allow_existing=True)
+    def test_t3_key_aliases_count_as_the_same_shortcut(self):
+        modifier='ctrl' if sys.platform=='darwin' else 'mod'
+        alias={'key':'Control+2','command':'thread.jump.2'}
+        override={'key':'2+CONTROL','command':'custom.second','when':'editorFocus'}
+        scoped={'key':'control + 3','command':'custom.third','when':'editorFocus'}
+        self.write(self.home/'.t3/userdata/keybindings.json',[alias,override,scoped])
+        bindings={p.name:a for p,_,a in self.setup.planned_t3({'role':'headless'})}['keybindings.json']
+        self.assertNotIn({'key':modifier+'+2','command':'thread.jump.2'},bindings)
+        self.assertLess(bindings.index({'key':modifier+'+3','command':'thread.jump.3'}),bindings.index(scoped))
+        self.assertEqual(self.setup.t3_chord('Shift+Option+K'),self.setup.t3_chord('alt+shift+k'))
+        self.assertEqual(self.setup.t3_chord('mod+k'),self.setup.t3_chord('cmd+k' if sys.platform=='darwin' else 'ctrl+k'))
+    def test_toml_dotted_keys_get_dotted_siblings(self):
+        import tomllib
+        text='model = "a"\nfeatures . "hooks" = false\n\n[tui]\nx = 1\n'
+        out=self.setup.merge_toml(text,{'features':{'hooks':True,'realtime_conversation':True}})
+        self.assertNotIn('[features]',out);self.assertEqual(out.count('['),1)
+        self.assertEqual(tomllib.loads(out),{'model':'a','features':{'hooks':True,'realtime_conversation':True},'tui':{'x':1}})
+        self.assertIn('features.realtime_conversation = true',out)
     def test_legacy_mixed_setup_t3_commands_are_retired(self):
         legacy=load('legacy',SOURCE/'dot_local/bin/executable_claude-mixed-setup')
         with self.assertRaisesRegex(ValueError,'no longer manages T3'):legacy.planned_t3({})
