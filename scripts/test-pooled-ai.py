@@ -345,15 +345,19 @@ class PoolTests(unittest.TestCase):
     def test_retired_keybinding_removed_and_user_bindings_kept(self):
         mine={'key':'ctrl+w','command':'script.custom.run'};stale={'key':'mod+shift+b','command':'rightPanel.toggle'}
         panel={'key':'mod+shift+b','command':'threadPanel.toggle','when':'!terminalFocus'}
-        self.write(self.home/'.t3/userdata/keybindings.json',[mine,stale,panel])
+        jump={'key':'mod+2','command':'thread.jump.2','when':'editorFocus'};other={'key':'mod+3','command':'thread.jump.3'}
+        scoped={'key':'mod+shift+b','command':'rightPanel.toggle','when':'previewFocus'}
+        self.write(self.home/'.t3/userdata/keybindings.json',[mine,stale,panel,jump,other,scoped])
         bindings={p.name:a for p,_,a in self.setup.planned_t3({'role':'headless'})}['keybindings.json']
-        self.assertIn(mine,bindings);self.assertIn(panel,bindings);self.assertNotIn(stale,bindings)
+        for kept in (mine,panel,jump,other,scoped): self.assertIn(kept,bindings)
+        self.assertNotIn(stale,bindings)
     def test_cli_plan_plugins_and_preferences(self):
         self.write(self.home/'.claude/settings.json',{'model':'opus[1m]','enabledPlugins':{'expo@anthropic-plugin-directory':True,'example-skills@anthropic-agent-skills':False,'typescript-lsp@claude-plugins-official':True},
                    'modelSettings':{'claude-fable-5-1':{'effortLevel':'high'}},'env':{'KEEP':'yes'}})
         (self.home/'.codex').mkdir();(self.home/'.codex/config.toml').write_text('model = "old"\n[tui]\ntheme = "x"\n')
         (self.home/'.grok').mkdir();(self.home/'.grok/config.toml').write_text('[models]\ndefault_reasoning_effort = "medium"\n')
-        self.write(self.home/'.claude/plugins/installed_plugins.json',{'plugins':{'expo@anthropic-plugin-directory':[{}],'onlay@onlay':[{}]}})
+        self.write(self.home/'.claude/plugins/installed_plugins.json',{'plugins':{'expo@anthropic-plugin-directory':[{'scope':'user'}],
+            'onlay@onlay':[{'scope':'user'}],'playground@claude-plugins-official':[{'scope':'project'}],'example-skills@anthropic-agent-skills':[{'scope':'user'}]}})
         self.write(self.home/'.claude/plugins/known_marketplaces.json',{'onlay':{}})
         plan={p.name:b for p,_,b in self.setup.planned_cli()}
         claude=json.loads(plan['settings.json'])
@@ -370,7 +374,40 @@ class PoolTests(unittest.TestCase):
         steps=[' '.join(s) for s in self.setup.planned_claude_plugin_steps()]
         self.assertIn('claude plugin marketplace add anthropics/skills',steps);self.assertNotIn('claude plugin install onlay@onlay --scope user',steps)
         self.assertIn('claude plugin uninstall expo@anthropic-plugin-directory --scope user',steps)
+        self.assertIn('claude plugin install playground@claude-plugins-official --scope user',steps)
+        self.assertEqual([s for s in steps if 'uninstall' in s],['claude plugin uninstall expo@anthropic-plugin-directory --scope user'])
+        self.assertEqual(self.setup.planned_claude_plugin_replacements(),[{'from':'expo@anthropic-plugin-directory','to':'expo@claude-plugins-official'}])
         self.assertLess(steps.index('claude plugin install expo@claude-plugins-official --scope user'),steps.index('claude plugin uninstall expo@anthropic-plugin-directory --scope user'))
+    def test_toml_merge_skips_matching_values_and_keeps_comments(self):
+        text='model = "gpt-6.3-astra"  # pinned\nmodel_reasoning_effort = "high" # mine # still\nurl = "a#b"\n'
+        out=self.setup.merge_toml(text,{'model':'gpt-6.3-astra','model_reasoning_effort':'xhigh','url':'a#b'})
+        self.assertEqual(out,'model = "gpt-6.3-astra"  # pinned\nmodel_reasoning_effort = "xhigh" # mine # still\nurl = "a#b"\n')
+        self.assertEqual(self.setup.merge_toml(text,{'model':'gpt-6.3-astra'}),text)
+    def test_client_plan_removes_retired_keys_only(self):
+        self.write(self.home/'.t3/userdata/client-settings.json',{'planModeEnabled':False,'legacySidebarEnabled':False,'boringSidebarEnabled':True,'custom':1})
+        client={p.name:a for p,_,a in self.setup.planned_t3({'role':'desktop'})}['client-settings.json']
+        self.assertNotIn('planModeEnabled',client);self.assertNotIn('legacySidebarEnabled',client)
+        self.assertTrue(client['boringSidebarEnabled']);self.assertEqual(client['custom'],1)
+    def test_only_exact_legacy_provider_ids_are_cleaned(self):
+        keep={'provider':'claude-mixed-extra','model':'m'}
+        self.write(self.home/'.t3/userdata/settings.json',{'favorites':[keep],'providerModelPreferences':{'claudeAgent':{'hidden':['x']},'claude-mixed-extra':{'a':1}}})
+        self.pool.migrate_accounts(True)
+        with contextlib.redirect_stdout(io.StringIO()):self.setup.migrate_pool({'role':'headless'},True,phase='t3')
+        server=self.pool.read(self.home/'.t3/userdata/settings.json')
+        self.assertIn(keep,server['favorites']);self.assertEqual(server['providerModelPreferences']['claudeAgent'],{'hidden':['x']})
+        self.assertIn('claude-mixed-extra',server['providerModelPreferences'])
+    def test_fresh_cli_setup_reconciles_plugins(self):
+        calls=[]
+        self.setup.ensure_hook_runtime=lambda:None
+        self.setup.run=lambda args,**kw:calls.append([str(a) for a in args])
+        fake=self.home/'bin/claude';fake.parent.mkdir();fake.write_text('')
+        with patch.object(self.setup.shutil,'which',lambda name,**kw:str(fake) if name=='claude' else None),contextlib.redirect_stdout(io.StringIO()):
+            self.setup.configure_cli()
+        self.assertIn([str(fake),'plugin','install','onlay@onlay','--scope','user'],calls)
+        self.assertTrue(json.loads((self.home/'.claude/settings.json').read_text())['enabledPlugins']['onlay@onlay'])
+    def test_legacy_mixed_setup_t3_commands_are_retired(self):
+        legacy=load('legacy',SOURCE/'dot_local/bin/executable_claude-mixed-setup')
+        with self.assertRaisesRegex(ValueError,'no longer manages T3'):legacy.planned_t3({})
     def test_proxy_guard_detects_process_and_endpoint(self):
         guard=load('guard',SOURCE/'dot_local/bin/executable_cpapi');guard.ROOT=self.root
         with patch.object(guard.subprocess,'run',return_value=types.SimpleNamespace(stdout='/usr/bin/CLIProxyAPI\n')):

@@ -140,8 +140,8 @@ into each application's own settings. There is no background synchronization.
 | File | Purpose | Used when |
 | --- | --- | --- |
 | `models.json` | Shared model choices (including T3 Git-text, fallback and speech models), reasoning effort and Codex service tier | CLI and T3 preference merges |
-| `cli-preferences.json` | Shared Claude, Codex and Grok preferences; `claudePlatforms` per-OS Claude values; `claudePlugins` shared marketplaces and plugins | CLI preference merge |
-| `t3/preferences.json` | Shared server, desktop, browser and model-menu preferences; `server.favorites` are added when missing | T3 preference merge |
+| `cli-preferences.json` | Shared Claude, Codex and Grok preferences; `claudePlugins` shared marketplaces, plugins and exact replacements | CLI preference merge |
+| `t3/preferences.json` | Shared server, desktop, browser and model-menu preferences; `server.favorites` are added when missing; `retiredClient` keys are removed | T3 preference merge |
 | `t3/profiles.json` | Native provider definitions: `set` fields are owned, `seed` only creates a missing instance, `platforms` overlays per OS | T3 preference and pool merges |
 | `t3/keybindings.json` | Intentional shortcut overrides (`bindings`, platform-specific modifiers) and `retired` ones this setup removes | T3 preference merge |
 | `bootstrap.json` | Seed configuration for a new proxy and the quota-reset-router plugin block | Installation and pool config phase |
@@ -177,13 +177,22 @@ every field their profile does not own (for example `usageAccess`, display
 names and custom models); favorites, model menus and keybindings the user adds
 are never removed or reordered; keys such as `guestSharingEnabled` that no
 input names are left as each machine has them. T3 keybindings list only
-deliberate overrides, not the app's defaults. `mcpGatewayEnabled` is set only
-when the local chezmoi answer `ai.t3_mcp_gateway` is `true` or `false`.
+deliberate overrides, not the app's defaults; `retired` removes only exact
+key/command/condition matches this setup wrote earlier. `mcpGatewayEnabled` is
+set only when the local chezmoi answer `ai.t3_mcp_gateway` is `true` or `false`.
+CLI TOML values that already match are left exactly as written, and a changed
+line keeps its inline comment.
 
-`--cli-diff` also lists the Claude plugin steps (`claude plugin marketplace
-add` / `install` / `uninstall` of a replaced copy) that `--apply-cli-changes`
-runs at user scope. Plugins outside `claudePlugins.enabled` keep their state;
-only an entry named in `replaces` is swapped for the shared one.
+`--cli-diff` also lists each applicable `Claude plugin replacement` and the
+plugin steps (`claude plugin marketplace add`, `install`, and `uninstall` of a
+replaced ID) that `--apply-cli-changes` and a fresh `--install` run at user
+scope; a project- or local-scope install does not count as installed. Only the
+IDs in `claudePlugins.enabled` are managed; a `replace` entry swaps exactly its
+`from` ID for its `to` ID. Every other plugin keeps its state.
+
+The legacy `claude-mixed-setup` launcher no longer manages T3 settings: its
+per-account provider profiles were retired with the pooled setup, so its T3
+commands stop with a message pointing to `ai-setup`.
 
 The helper is `~/.local/bin/ai-setup`. The proxy directory holds live
 connection settings and credentials, while private historical backups belong

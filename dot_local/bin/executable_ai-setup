@@ -117,6 +117,24 @@ def model_selection(provider):
     return {'instanceId': provider, 'model': model, 'options': options}
 
 
+def toml_inline_comment(rest):
+    """The `# comment` after a TOML value on one line, ignoring `#` inside strings."""
+    quote, i = None, 0
+    while i < len(rest):
+        c = rest[i]
+        if quote:
+            if c == '\\' and quote == '"':
+                i += 1
+            elif c == quote:
+                quote = None
+        elif c in '"\'':
+            quote = c
+        elif c == '#':
+            return rest[i:].rstrip('\r\n')
+        i += 1
+    return ''
+
+
 def merge_toml(text, selected):
     """Edit selected scalar settings, preserving all other TOML and comments.
 
@@ -142,21 +160,26 @@ def merge_toml(text, selected):
             end = next((i for i, _ in headers if i >= start), len(lines))
         else:
             end = headers[0][0] if headers else len(lines)
-        assignment = key + ' = ' + json.dumps(value, ensure_ascii=False) + '\n'
+        rendered = json.dumps(value, ensure_ascii=False)
         pattern = re.compile(r'^\s*(?:' + re.escape(key) + r'|"' + re.escape(key) + r'"|\x27' + re.escape(key) + r'\x27)\s*=')
         for i in range(start, end):
-            if pattern.match(lines[i]):
-                lines[i] = assignment
+            match = pattern.match(lines[i])
+            if match:
+                # Keep the key as written and any inline comment after the value.
+                comment = toml_inline_comment(lines[i][match.end():])
+                lines[i] = lines[i][:match.end()] + ' ' + rendered + (' ' + comment if comment else '') + '\n'
                 return
-        lines.insert(end, assignment)
+        lines.insert(end, key + ' = ' + rendered + '\n')
 
     if lines and not lines[-1].endswith('\n'):
         lines[-1] += '\n'
-    def visit(values, table=''):
+    def visit(values, table='', present=before):
+        present = present if isinstance(present, dict) else {}
         for key, value in values.items():
             if isinstance(value, dict):
-                visit(value, '.'.join(filter(None, (table, key))))
-            else:
+                visit(value, '.'.join(filter(None, (table, key))), present.get(key))
+            elif key not in present or present[key] != value:
+                # Values that already match are left exactly as written.
                 update(table, key, value)
 
     visit(selected)
@@ -188,7 +211,6 @@ def planned_cli(hooks_only=False):
         'model': claude['model'],
         'effortLevel': claude['effort'],
     })
-    common = merge_preferences(common, preferences.get('claudePlatforms', {}).get(sys.platform, {}))
     proposed = merge_claude_preferences(merge_preferences(inherited, existing), common)
     proposed = merge_claude_plugins(proposed, preferences.get('claudePlugins', {}))
     if (ROOT / 'client-key').exists():
@@ -219,58 +241,94 @@ def planned_cli(hooks_only=False):
     return [(p, a, b) for p, a, b in changes if a != b]
 
 
+def claude_plugin_policy(plugins):
+    """Validate the shared plugin input: the managed IDs, their marketplaces and
+    exact one-entry replacements (`from` is swapped for `to`, nothing else)."""
+    enabled = plugins.get('enabled', [])
+    replacements = plugins.get('replace', [])
+    for item in replacements:
+        if set(item) != {'from', 'to'} or item['to'] not in enabled or item['from'] in enabled:
+            raise ValueError('cli-preferences.json claudePlugins.replace entries need an exact from/to pair.')
+    for plugin in enabled:
+        if plugin.split('@', 1)[-1] not in plugins.get('marketplaces', {}):
+            raise ValueError('cli-preferences.json: no marketplace declared for ' + plugin)
+    return enabled, replacements
+
+
 def merge_claude_plugins(settings, plugins):
     """Declare the shared marketplaces and enable the shared plugins.
 
-    Plugins outside the list keep their state (enabled or disabled). A shared
-    plugin that `replaces` another copy of itself from a different marketplace
-    takes over that entry; nothing else is ever disabled.
+    Only the listed IDs are touched. The single exception is an exact
+    `replace` pair, whose `from` entry gives way to its `to` plugin. Every
+    other plugin keeps its state, enabled or disabled.
     """
     result = copy.deepcopy(settings)
     if not plugins:
         return result
+    enabled_ids, replacements = claude_plugin_policy(plugins)
     known = result.setdefault('extraKnownMarketplaces', {})
     for name, source in plugins.get('marketplaces', {}).items():
         known[name] = merge_preferences(known.get(name, {}), {'source': source})
     enabled = result.setdefault('enabledPlugins', {})
-    for plugin in plugins.get('enabled', []):
+    for plugin in enabled_ids:
         enabled[plugin] = True
-        for old in plugins.get('replaces', {}).get(plugin, []):
-            enabled.pop(old, None)
+    for item in replacements:
+        enabled.pop(item['from'], None)
     return result
 
 
-def planned_claude_plugin_steps():
-    """Commands that install what the shared plugin list needs, user scope.
+def user_scope_plugins():
+    """Plugin IDs installed at user scope; project/local installs do not count."""
+    registry = read_json(HOME_DIR / '.claude/plugins/installed_plugins.json', {}).get('plugins', {})
+    return {plugin for plugin, entries in registry.items()
+            if any(isinstance(e, dict) and e.get('scope') == 'user' for e in entries or [])}
 
-    Read from Claude's own plugin registry; nothing is run here.
-    """
+
+def planned_claude_plugin_steps():
+    """Commands that bring the shared plugins to user scope, from Claude's own
+    plugin registry. Nothing is run here."""
     plugins = read_json(INPUTS / 'cli-preferences.json').get('claudePlugins', {})
-    registry = HOME_DIR / '.claude/plugins'
-    known = read_json(registry / 'known_marketplaces.json', {})
-    installed = read_json(registry / 'installed_plugins.json', {}).get('plugins', {})
+    if not plugins:
+        return []
+    enabled_ids, replacements = claude_plugin_policy(plugins)
+    known = read_json(HOME_DIR / '.claude/plugins/known_marketplaces.json', {})
+    installed = user_scope_plugins()
     steps = []
     for name, source in plugins.get('marketplaces', {}).items():
         if name not in known:
             if source.get('source') != 'github' or not source.get('repo'):
                 raise ValueError('Only GitHub marketplace sources are supported: ' + name)
             steps.append(['claude', 'plugin', 'marketplace', 'add', source['repo']])
-    for plugin in plugins.get('enabled', []):
+    for plugin in enabled_ids:
         if plugin not in installed:
             steps.append(['claude', 'plugin', 'install', plugin, '--scope', 'user'])
-        for old in plugins.get('replaces', {}).get(plugin, []):
-            if old in installed:
-                steps.append(['claude', 'plugin', 'uninstall', old, '--scope', 'user'])
+    for item in replacements:
+        # Removed only after its replacement is installed, and only at user scope.
+        if item['from'] in installed:
+            steps.append(['claude', 'plugin', 'uninstall', item['from'], '--scope', 'user'])
     return steps
+
+
+def planned_claude_plugin_replacements():
+    """The exact replacement pairs that apply here (old ID enabled or installed)."""
+    plugins = read_json(INPUTS / 'cli-preferences.json').get('claudePlugins', {})
+    if not plugins:
+        return []
+    _, replacements = claude_plugin_policy(plugins)
+    settings = read_json(HOME_DIR / '.claude/settings.json', {})
+    present = set(settings.get('enabledPlugins', {})) | user_scope_plugins()
+    return [item for item in replacements if item['from'] in present]
 
 
 def print_cli_diff():
     for path, before, after in planned_cli():
         parse = tomllib.loads if path.suffix == '.toml' else json.loads
         print_t3_diff([(path, parse(before) if before else {}, parse(after))])
+    for item in planned_claude_plugin_replacements():
+        print('Claude plugin replacement: ' + item['from'] + ' -> ' + item['to'])
     steps = planned_claude_plugin_steps()
     if steps:
-        print('Claude plugin steps (run by --apply-cli-changes):')
+        print('Claude plugin steps (user scope; run by --apply-cli-changes and fresh --install):')
         for step in steps:
             print('  ' + ' '.join(step))
 
@@ -302,7 +360,8 @@ def configure_cli(allow_existing=False, hooks_only=False):
         temp.replace(path)
     if changes:
         print('Saved selected CLI preferences. Backups:', archive if archive.exists() else 'not needed')
-    if allow_existing and not hooks_only:
+    if not hooks_only:
+        # Fresh setups (--install) and explicit applies both reconcile plugins.
         install_claude_plugins()
 
 
@@ -794,6 +853,10 @@ def t3_running():
         return True
 
 
+# The retired per-account Claude providers; nothing else is treated as legacy.
+LEGACY_PROVIDERS = ('claude-mixed-a', 'claude-mixed-b')
+
+
 def pooled_model_preferences(settings, reset_claude_menu=True):
     """v0.1.1 server owns model preferences; clean legacy client copies too.
     Favorites and menus the user sets in T3 are theirs: only the retired
@@ -801,11 +864,11 @@ def pooled_model_preferences(settings, reset_claude_menu=True):
     claudeAgent menu, whose legacy hidden list could hide Opus 5.5."""
     result = copy.deepcopy(settings)
     result['favorites'] = [f for f in result.get('favorites', [])
-        if not f.get('provider','').startswith('claude-mixed-')]
+        if f.get('provider') not in LEGACY_PROVIDERS]
     favorite = {'provider':'claudeAgent','model':'claude-opus-5-5'}
     if favorite not in result['favorites']: result['favorites'].append(favorite)
     menus = result.setdefault('providerModelPreferences', {})
-    for name in ('claude-mixed-a','claude-mixed-b') + (('claudeAgent',) if reset_claude_menu else ()):
+    for name in LEGACY_PROVIDERS + (('claudeAgent',) if reset_claude_menu else ()):
         menus.pop(name, None)
     return result
 
@@ -888,12 +951,10 @@ def planned_t3(machine):
         return binding['command'], binding.get('when', ''), binding['key']
 
     identities = {identity(b) for b in bindings}
-    # Shortcuts this setup used to write and no longer wants; exact matches only.
+    # Only shortcuts this setup itself wrote earlier and no longer wants, matched
+    # exactly on key, command and condition; user shortcuts are never removed.
     retired_bindings = {identity(b) for b in spec.get('retired', [])} - identities
-    # Remove only the old platform's digit shortcut; retain user-added shortcuts.
-    result = [b for b in result if identity(b) not in retired_bindings and not (
-        b['command'].startswith('thread.jump.') and re.fullmatch(r'(ctrl|mod)\+[1-9]', b['key'])
-        and identity(b) not in identities)]
+    result = [b for b in result if identity(b) not in retired_bindings]
     for binding in bindings:
         if binding not in result:
             result.append(copy.deepcopy(binding))
@@ -903,15 +964,15 @@ def planned_t3(machine):
         current = read_json(path, {})
         result = copy.deepcopy(current)
         result.update(preferences['client'])
+        # Client settings T3 no longer has, written by earlier versions of this setup.
+        for key in preferences.get('retiredClient', []):
+            result.pop(key, None)
         if 'favorites' in result:
             # Legacy client copy (the server owns favorites now): only drop
             # retired IDs and retired mixed providers, under any provider prefix.
-            elsewhere = {m['id'] for m in models['catalog'] if m.get('provider') != 'claude'}
             result['favorites'] = [f for f in result['favorites']
-                                   if not f.get('provider', '').startswith('claude-mixed-')
-                                   and f.get('model', '').rsplit('/', 1)[-1] not in retired
-                                   and not (f.get('provider', '').startswith('claude-mixed-')
-                                            and f.get('model') in elsewhere)]
+                                   if f.get('provider') not in LEGACY_PROVIDERS
+                                   and f.get('model', '').rsplit('/', 1)[-1] not in retired]
         if 'providerModelPreferences' in result or preferences['modelMenus']:
             menus = result.setdefault('providerModelPreferences', {})
             for name in ('claude-mixed-a', 'claude-mixed-b'):
@@ -1429,7 +1490,7 @@ def migrate_pool(machine, apply=False, phase="all", export_path=None):
     instances = after.setdefault('providerInstances', {})
     # The one-time menu reset belongs to the legacy mixed-provider migration;
     # once that is done, menus the user sets in T3 are left alone.
-    legacy = any(name.startswith('claude-mixed-') for name in [
+    legacy = any(name in LEGACY_PROVIDERS for name in [
         *instances, *after.get('providerModelPreferences', {}),
         *(f.get('provider', '') for f in after.get('favorites', []))])
     for name in ('claude-mixed-a', 'claude-mixed-b'):
@@ -1450,7 +1511,7 @@ def migrate_pool(machine, apply=False, phase="all", export_path=None):
     # retained legacy file when present, but do not invent one on service hosts.
     if client.exists() or machine.get('role') != 'headless':
         after['loadBalancingEnabled'] = False
-        after['favorites'] = [f for f in after.get('favorites', []) if not f.get('provider','').startswith('claude-mixed-')]
+        after['favorites'] = [f for f in after.get('favorites', []) if f.get('provider') not in LEGACY_PROVIDERS]
         for name in ('claude-mixed-a', 'claude-mixed-b'):
             after.get('providerModelPreferences', {}).pop(name, None)
         favorite = {'provider':'claudeAgent','model':'claude-opus-5-5'}

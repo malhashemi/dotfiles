@@ -6,10 +6,13 @@ normal = "block"
 select = "underline"
 
 [keys.normal]
+# Yazi picker. The chosen path goes through a file in a private (0700)
+# directory, named after this Helix process ($PPID of each shell it runs) and
+# removed as soon as it is read.
 C-y = [
-  ':sh rm -f /tmp/unique-file',
-  ':insert-output yazi %{buffer_name} --chooser-file=/tmp/unique-file',
+  ':sh mkdir -p -m 700 $HOME/.cache/helix-yazi && rm -f $HOME/.cache/helix-yazi/$PPID',
+  ':insert-output yazi %{buffer_name} --chooser-file=$HOME/.cache/helix-yazi/$PPID',
   ':insert-output echo "\x1b[?1049h\x1b[?2004h" > /dev/tty',
-  ':open %sh{cat /tmp/unique-file}',
+  ':open %sh{cat $HOME/.cache/helix-yazi/$PPID; rm -f $HOME/.cache/helix-yazi/$PPID}',
   ':redraw',
 ]

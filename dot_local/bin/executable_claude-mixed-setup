@@ -569,6 +569,11 @@ def t3_running():
 
 
 def planned_t3(machine):
+    # Retired: the per-account mixed T3 providers this merged were replaced by the
+    # pooled native claudeAgent, and t3/profiles.json no longer describes them.
+    # ai-setup owns T3 settings now; this legacy launcher keeps only its other commands.
+    raise ValueError('claude-mixed-setup no longer manages T3 settings (retired with the pooled '
+                     'setup). Use ai-setup --t3-diff / --apply-t3-changes. No files changed.')
     state = HOME_DIR / '.t3/userdata'
     preferences = read_json(INPUTS / 't3/preferences.json')
     path = state / 'settings.json'

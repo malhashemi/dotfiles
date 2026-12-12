@@ -96,9 +96,13 @@
     "snapShotSound": "soft-pop",
     "snapShotFlash": true,
     "snapShotAnimations": true,
-    "boringSidebarEnabled": false,
     "boringSidebarMultilineRows": true,
     "browserSearchEngine": "google"
   },
+  "retiredClient": [
+    "legacySidebarEnabled",
+    "contextWindowMeterEnabled",
+    "planModeEnabled"
+  ],
   "modelMenus": {}
 }
