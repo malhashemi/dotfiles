@@ -2,9 +2,7 @@
   "server": {
     "sidebarAutoSettleAfterDays": null,
     "enableDeviceSupport": true,
-    "linkedEnvironmentsEnabled": true,
     "workflowsEnabled": true,
-    "promptSuggestionsEnabled": true,
     "enableAgentDeviceAccess": true,
     "autoResumeLimitedThreads": true,
     "idleCompaction": "off",
