@@ -1015,6 +1015,12 @@ def t3_running():
 LEGACY_PROVIDERS = ('claude-mixed-a', 'claude-mixed-b')
 
 
+def default_claude_favorite():
+    """The shared Claude favorite follows T3's default model in models.json."""
+    return {'provider': 'claudeAgent',
+            'model': model_defaults()['t3']['defaultModelSelection']['model']}
+
+
 def pooled_model_preferences(settings, reset_claude_menu=True):
     """v0.1.1 server owns model preferences; clean legacy client copies too.
     Favorites and menus the user sets in T3 are theirs: only the retired
@@ -1023,7 +1029,7 @@ def pooled_model_preferences(settings, reset_claude_menu=True):
     result = copy.deepcopy(settings)
     result['favorites'] = [f for f in result.get('favorites', [])
         if f.get('provider') not in LEGACY_PROVIDERS]
-    favorite = {'provider':'claudeAgent','model':'claude-opus-5-5'}
+    favorite = default_claude_favorite()
     if favorite not in result['favorites']: result['favorites'].append(favorite)
     menus = result.setdefault('providerModelPreferences', {})
     for name in LEGACY_PROVIDERS + (('claudeAgent',) if reset_claude_menu else ()):
@@ -1720,7 +1726,7 @@ def migrate_pool(machine, apply=False, phase="all", export_path=None):
         after['favorites'] = [f for f in after.get('favorites', []) if f.get('provider') not in LEGACY_PROVIDERS]
         for name in ('claude-mixed-a', 'claude-mixed-b'):
             after.get('providerModelPreferences', {}).pop(name, None)
-        favorite = {'provider':'claudeAgent','model':'claude-opus-5-5'}
+        favorite = default_claude_favorite()
         if favorite not in after['favorites']: after['favorites'].append(favorite)
         if legacy:
             after.setdefault('providerModelPreferences', {}).pop('claudeAgent', None)

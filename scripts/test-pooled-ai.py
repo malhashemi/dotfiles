@@ -306,7 +306,8 @@ class PoolTests(unittest.TestCase):
         self.write(self.home/'.t3/userdata/settings.json',{'favorites':[{'provider':'claude-mixed-b','model':'fable'}], 'providerModelPreferences':{'claudeAgent':{'hidden':['claude-opus-5-5']},'codex':{'keep':True}}})
         self.migrate()
         server=self.pool.read(self.home/'.t3/userdata/settings.json')
-        self.assertIn({'provider':'claudeAgent','model':'claude-opus-5-5'},server['favorites'])
+        default=self.setup.model_defaults()['t3']['defaultModelSelection']['model']
+        self.assertIn({'provider':'claudeAgent','model':default},server['favorites'])
         self.assertNotIn('claudeAgent',server['providerModelPreferences']);self.assertIn('codex',server['providerModelPreferences'])
         self.setup.migrate_pool({},True,export_path=self.home/'patch.json')
         self.assertEqual(self.pool.read(self.home/'patch.json')['serverSettingsPatch'],{})
